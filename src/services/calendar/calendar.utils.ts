@@ -27,7 +27,16 @@ export function calendarOrganizationAccess(actor: any, organization: any) {
   const role = normalizeLeaveRole(actor.role);
   if (["admin", "hradmin"].includes(role)) return true;
   const department = normalized(organization?.departmentNameSnapshot);
-  if (role === "departmenthead") return Boolean(department) && department === normalized(actor.department);
+  if (role === "departmenthead") {
+    // Calendar requests resolve actual head relationships once; other modules keep their existing scope.
+    if (Array.isArray(actor.calendarDepartments)) {
+      const departmentId = calendarId(organization?.department);
+      return actor.calendarDepartments.some((item: any) => departmentId
+        ? calendarId(item) === departmentId
+        : Boolean(department) && normalized(item.departmentName) === department);
+    }
+    return Boolean(department) && department === normalized(actor.department);
+  }
   if (role !== "hr") return false;
   const scope = actor.hrScope || {};
   const departments = (scope.departments || []).map(normalized);
@@ -39,7 +48,10 @@ export function calendarOrganizationAccess(actor: any, organization: any) {
 }
 
 export function canUseOrganizationCalendar(actor: any) {
-  return ["admin", "hradmin", "hr", "departmenthead"].includes(normalizeLeaveRole(actor.role)) &&
+  const role = normalizeLeaveRole(actor.role);
+  if (role === "hr" && !(actor.hrScope?.departments || []).some((name: any) => normalized(name))) return false;
+  if (role === "departmenthead" && Array.isArray(actor.calendarDepartments) && !actor.calendarDepartments.length) return false;
+  return ["admin", "hradmin", "hr", "departmenthead"].includes(role) &&
     (hasPermission(actor, PERMISSION_KEYS.VIEW_LEAVE_REQUESTS) || hasPermission(actor, PERMISSION_KEYS.VIEW_REMOTE_WORK_REQUESTS));
 }
 
@@ -110,5 +122,24 @@ export function calendarRowMatches(row: any, category: CalendarCategory, include
   if (category === "leave" || category === "wfh") return events.some((event: any) => event.kind === category);
   if (category === "holiday") return Boolean(row.holiday);
   if (category === "weekly_off") return row.dayType === "weekly_off";
-  return events.length > 0 || Boolean(row.holiday) || row.dayType === "weekly_off" || row.dayType === "unconfigured";
+  return true;
+}
+
+export function permanentWfhCoverage(days: Array<{ request: any; day: any }>, classification: any) {
+  const scheduledMinutes = Number(classification.schedule?.scheduledMinutes || 0);
+  const expectedMinutes = Number(classification.expectedWorkMinutes || 0);
+  const portions = new Map<string, number>();
+  let hourlyMinutes = 0;
+  // Repeated daily portions must not inflate leave coverage; hourly requests contribute their actual minutes.
+  for (const { request, day } of days) {
+    if (request.status !== "approved" || Number(day.chargedUnits || 0) <= 0) continue;
+    if (request.leaveUnit === "hours") hourlyMinutes += Number(day.chargedUnits) * 60;
+    else portions.set(day.portion || "full", Math.max(portions.get(day.portion || "full") || 0, Number(day.chargedUnits)));
+  }
+  const absentMinutes = Math.min(1, [...portions.values()].reduce((sum, units) => sum + units, 0)) * scheduledMinutes + hourlyMinutes;
+  if (!expectedMinutes || absentMinutes >= expectedMinutes) return null;
+  return {
+    portion: portions.has("first_half") && !portions.has("second_half") ? "second_half" : portions.has("second_half") && !portions.has("first_half") ? "first_half" : "full",
+    units: Math.round((expectedMinutes - absentMinutes) / scheduledMinutes * 10000) / 10000,
+  };
 }

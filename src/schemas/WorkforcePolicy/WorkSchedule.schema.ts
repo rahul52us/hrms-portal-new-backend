@@ -45,7 +45,7 @@ const WorkScheduleSchema = new Schema<WorkScheduleI>(
 WorkScheduleSchema.index({ company: 1, code: 1 }, { unique: true });
 WorkScheduleSchema.index(
   { company: 1, sourceAttendancePolicy: 1 },
-  { unique: true, sparse: true }
+  { name: "work_schedule_migration_source_unique", unique: true, partialFilterExpression: { sourceAttendancePolicy: { $type: "objectId" } } }
 );
 WorkScheduleSchema.index({ company: 1, status: 1, name: 1 });
 

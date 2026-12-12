@@ -4,6 +4,9 @@
   "description": "",
   "main": "src/index.ts",
   "scripts": {
+    "workforce:schedule-index:check": "ts-node src/scripts/repairWorkScheduleSourceIndex.ts",
+    "workforce:schedule-index:repair": "ts-node src/scripts/repairWorkScheduleSourceIndex.ts --apply",
+    "test:workforce-qa": "ts-node src/services/workforcePolicy/workforcePolicyQa.test.ts",
     "test:policy-assignment-employees": "ts-node src/services/workforcePolicy/policyAssignmentEmployees.test.ts",
     "test:request-company-context": "ts-node src/modules/config/requestCompanyContext.test.ts",
     "test:workforce-policy-models": "ts-node src/schemas/WorkforcePolicy/WorkforcePolicyAssignment.schema.test.ts",
@@ -115,6 +118,7 @@
     "test:approval-workflow-version": "ts-node src/services/approval/approvalWorkflowVersion.test.ts",
     "test:notifications": "ts-node src/services/notification/notification.test.ts",
     "test:calendar": "ts-node src/services/calendar/calendar.test.ts",
+    "test:calendar:qa": "ts-node src/services/calendar/calendar.qa.test.ts",
     "test:calendar:live": "ts-node src/services/calendar/calendar.live.test.ts",
     "test:calendar:batch": "ts-node src/services/calendar/calendar.batch.test.ts",
     "test:payroll-components": "ts-node src/schemas/Payroll/SalaryComponent.schema.test.ts",

@@ -32,7 +32,7 @@ export function workforceEmployeeReadScope(actor: any): any {
   }
   if (role === "hr") {
     const scope = actor.hrScope || {}, departments = names(scope.departments), teams = names(scope.teams);
-    if (!departments.length) throw generateError("HR department scope is missing", 403);
+    if (!departments.length) throw generateError("Your HR coverage has not been configured. Ask a company administrator or HR Admin to assign the departments you manage in your HR scope, then sign in again.", 403);
     const match: any = { $and: [{ $or: departments.map((department) => ({ department: { $regex: exact(department) } })) }] };
     if (teams.length) match.$and.push({ $or: teams.map((team) => ({ team: { $regex: exact(team) } })) });
     const source = scope.officeLocations || scope.officeLocationIds || scope.locations || scope.locationIds || [];

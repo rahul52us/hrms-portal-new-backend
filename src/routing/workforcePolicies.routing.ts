@@ -65,10 +65,15 @@ import {
 } from "../services/workforcePolicy/remoteWorkPolicy.service";
 import { archiveTimesheetPolicy, changeTimesheetPolicyVersion, createTimesheetPolicy, createTimesheetPolicyVersion, getTimesheetPolicy, listTimesheetPolicies, previewTimesheetPolicy } from "../services/workforcePolicy/timesheetPolicy.service";
 import { guardTimesheetWrite } from "../services/timesheet/timesheetWriteGuard";
+import { cancelPolicyDraft } from "../services/workforcePolicy/policyDraftLifecycle.service";
 
 const workforcePoliciesRouting = express.Router();
 
 workforcePoliciesRouting.use(authenticate);
+workforcePoliciesRouting.post("/attendance/:policyId/versions/:versionId/cancel", cancelPolicyDraft("attendance"));
+workforcePoliciesRouting.post("/work-schedules/:scheduleId/versions/:versionId/cancel", cancelPolicyDraft("schedule"));
+workforcePoliciesRouting.post("/holiday-calendars/:calendarId/versions/:versionId/cancel", cancelPolicyDraft("holiday"));
+workforcePoliciesRouting.post("/remote-work-policies/:policyId/versions/:versionId/cancel", cancelPolicyDraft("remote"));
 
 workforcePoliciesRouting.get("/timesheet-policies", listTimesheetPolicies);
 workforcePoliciesRouting.post("/timesheet-policies", createTimesheetPolicy);

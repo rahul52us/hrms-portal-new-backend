@@ -44,6 +44,9 @@ export interface RemoteWorkPolicyVersionI extends Document {
   rules: RemoteWorkRules;
   createdBy: mongoose.Types.ObjectId;
   publishedAt?: Date | null;
+  cancelledAt?: Date | null;
+  cancelledBy?: mongoose.Types.ObjectId | null;
+  cancellationReason?: string;
   publishedBy?: mongoose.Types.ObjectId | null;
   createdAt?: Date;
   updatedAt?: Date;
@@ -98,9 +101,12 @@ const RemoteWorkPolicyVersionSchema = new Schema<RemoteWorkPolicyVersionI>(
     rules: { type: RemoteWorkRulesSchema, required: true, default: () => ({}) },
     createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
     publishedAt: { type: Date, default: null },
+    cancelledAt: { type: Date, default: null },
+    cancelledBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    cancellationReason: { type: String, trim: true, maxlength: 500 },
     publishedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
   },
-  { timestamps: true }
+  { timestamps: true, optimisticConcurrency: true }
 );
 
 RemoteWorkPolicyVersionSchema.index(

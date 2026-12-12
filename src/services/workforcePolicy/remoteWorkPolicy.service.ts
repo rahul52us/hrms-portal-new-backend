@@ -85,6 +85,11 @@ function normalizeRules(input: any = {}, current?: any): RemoteWorkRules {
   if (!requireReason && minimumReasonLength > 0) {
     throw generateError("Minimum reason length must be 0 when a reason is not required", 400);
   }
+  const minimumNoticeDays = integer(input.minimumNoticeDays, base.minimumNoticeDays, "Minimum notice", 0, 365);
+  const maximumAdvanceDays = integer(input.maximumAdvanceDays, base.maximumAdvanceDays, "Maximum advance window", 0, 730);
+  if (maximumAdvanceDays > 0 && minimumNoticeDays > maximumAdvanceDays) {
+    throw generateError("Minimum notice days cannot exceed maximum advance days. Use 0 maximum advance for no limit.", 422);
+  }
   return {
     approvalMode,
     approvalWorkflow: optionalReference(
@@ -103,8 +108,8 @@ function normalizeRules(input: any = {}, current?: any): RemoteWorkRules {
     maxDaysPerWeek: integer(input.maxDaysPerWeek, base.maxDaysPerWeek, "Weekly WFH limit", 0, 7),
     maxDaysPerMonth: integer(input.maxDaysPerMonth, base.maxDaysPerMonth, "Monthly WFH limit", 0, 31),
     maxConsecutiveDays: integer(input.maxConsecutiveDays, base.maxConsecutiveDays, "Consecutive WFH limit", 0, 31),
-    minimumNoticeDays: integer(input.minimumNoticeDays, base.minimumNoticeDays, "Minimum notice", 0, 365),
-    maximumAdvanceDays: integer(input.maximumAdvanceDays, base.maximumAdvanceDays, "Maximum advance window", 0, 730),
+    minimumNoticeDays,
+    maximumAdvanceDays,
     allowHalfDay: typeof input.allowHalfDay === "boolean" ? input.allowHalfDay : base.allowHalfDay,
     requireReason,
     minimumReasonLength,

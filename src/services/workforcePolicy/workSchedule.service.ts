@@ -320,6 +320,9 @@ export async function createWorkScheduleService(req: any, res: Response, next: N
       await WorkSchedule.deleteOne({ _id: createdScheduleId }).catch(() => undefined);
     }
     if (error?.code === 11000) {
+      if (error?.keyPattern?.sourceAttendancePolicy || /sourceAttendancePolicy|work_schedule_migration_source_unique/.test(String(error?.message))) {
+        return next(generateError("Work schedule migration-source index conflict. Ask the administrator to run the work-schedule index check/repair; this is not a duplicate schedule code.", 409));
+      }
       return next(generateError("A work schedule with this code already exists", 409));
     }
     next(error);

@@ -1,6 +1,7 @@
 import { NextFunction, Response } from "express";
 import mongoose from "mongoose";
 import { generateError } from "../../config/Error/functions";
+import { confirmedOn } from "../employeeAssignment/probation.utils";
 import AttendanceRecord from "../../schemas/Attendance/AttendanceRecord.schema";
 import LeaveRequest from "../../schemas/Leave/LeaveRequest.schema";
 import EmployeeDayRequestLock from "../../schemas/Request/EmployeeDayRequestLock.schema";
@@ -253,14 +254,11 @@ async function calculateRequest(options: {
   if (Number(rules.maximumAdvanceDays || 0) > 0 && noticeDays > Number(rules.maximumAdvanceDays)) {
     throw generateError(`WFH can be requested at most ${rules.maximumAdvanceDays} calendar days in advance`, 422);
   }
-  if (rules.probationEligibility === "not_allowed") {
+  if (rules.probationEligibility === "not_allowed" && !confirmedOn(options.employee.confirmationDate, eligible[0].attendanceDate)) {
     throw generateError("WFH is disabled by the configured probation rule", 422);
   }
   if (rules.probationEligibility === "after_confirmation") {
-    const confirmation = options.employee.confirmationDate
-      ? new Date(options.employee.confirmationDate).toISOString().slice(0, 10)
-      : "";
-    if (!confirmation || eligible[0].attendanceDate < confirmation) {
+    if (!confirmedOn(options.employee.confirmationDate, eligible[0].attendanceDate)) {
       throw generateError("WFH is available only after employee confirmation", 422);
     }
   }

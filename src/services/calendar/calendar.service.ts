@@ -13,13 +13,16 @@ import LeaveRequest from "../../schemas/Leave/LeaveRequest.schema";
 import RemoteWorkRequest from "../../schemas/Request/RemoteWorkRequest.schema";
 import { getEmployeeRequestActor, resolveEmployeeRequestCompanyId } from "../leave/leaveAccess.utils";
 import { parseAttendanceDate } from "../attendance/employeeDayContext.utils";
+import { resolveEmployeeDayContext } from "../attendance/employeeDayContext.service";
+import { dateInZone } from "../timesheet/timesheet.utils";
+import { hasPermission, PERMISSION_KEYS } from "../permissions/permission.utils";
 import {
   CalendarCategory, CalendarScope, calendarDates, calendarId, calendarOrganizationAccess,
   calendarEmployeeActive, calendarVisible, calendarRequestEvent, calendarDayClassification,
-  calendarRowMatches, canUseOrganizationCalendar, effectiveOn, selectCalendarPolicy,
+  calendarRowMatches, canUseOrganizationCalendar, effectiveOn, selectCalendarPolicy, permanentWfhCoverage,
 } from "./calendar.utils";
 
-const EMPLOYEE_FIELDS = "_id name code company department team officeLocation reportingManager joiningDate createdAt employmentEndDate deletedAt";
+const EMPLOYEE_FIELDS = "_id name code company department team officeLocation reportingManager joiningDate createdAt employmentEndDate deletedAt is_enabled";
 const REQUEST_FIELDS = "_id employee employeeNameSnapshot leaveTypeNameSnapshot leaveTypeCodeSnapshot leaveUnit fromDate toDate dayBreakdown dates reason status currentApprovers approver approvalInstance cancellationStatus";
 
 function validId(value: any, label: string) {
@@ -32,6 +35,7 @@ async function context(req: any, singleDate = false) {
   const actor = getEmployeeRequestActor(req);
   if (actor.role === "superadmin") throw generateError("The workforce calendar is available to company accounts only", 403);
   const company = resolveEmployeeRequestCompanyId(actor, req.query.companyId, "calendar");
+  if (actor.role === "departmenthead") actor.calendarDepartments = await Department.find({ company, deletedAt: null, departmentHead: actor._id }).select("_id departmentName").lean();
   const scope = String(req.query.scope || "mine") as CalendarScope;
   if (!["mine", "reportees", "organization"].includes(scope)) throw generateError("scope must be mine, reportees, or organization", 400);
   if (scope === "organization" && !canUseOrganizationCalendar(actor)) throw generateError("You cannot view the organization calendar", 403);
@@ -122,24 +126,25 @@ export async function calendarData(
   return { departments, classify, from, to };
 }
 
-export function fallbackOrganization(employee: any, departments: any[]) {
-  const department = departments.find((item) => String(item.departmentName).toLowerCase() === String(employee.department || "").toLowerCase());
+export function fallbackOrganization(employee: any, departments: any[], locations: any[] = []) {
+  const department = departments.find((item) => calendarId(item) === calendarId(employee.department) || String(item.departmentName).toLowerCase() === String(employee.department || "").toLowerCase());
   const team = department?.teams?.find((item: any) => String(item.name).toLowerCase() === String(employee.team || "").toLowerCase());
   return {
     department: department?._id || null, departmentNameSnapshot: employee.department || "",
     teamId: team?._id || null, teamNameSnapshot: employee.team || "",
-    officeLocation: employee.officeLocation || null, officeLocationNameSnapshot: "",
+    officeLocation: employee.officeLocation || null,
+    officeLocationNameSnapshot: employee.officeLocation?.name || locations.find((item) => calendarId(item) === calendarId(employee.officeLocation))?.name || "",
     reportingManager: employee.reportingManager || null, source: "current_user_fallback",
   };
 }
 
 // Stream employees in batches; policy configuration is fetched once, not once per employee/day.
-async function visitCalendarRows(ctx: Awaited<ReturnType<typeof context>>, visit: (row: any) => boolean | void) {
+async function visitCalendarRows(ctx: Awaited<ReturnType<typeof context>>, visit: (row: any) => boolean | void, employeeSearch = false) {
   const data = await calendarData(ctx.company, ctx.dates);
   let after: any = null;
   const diagnostics = { currentAssignmentFallbackEmployees: 0, missingHistoryEmployees: 0 };
   for (;;) {
-    const match: any = { company: ctx.company, role: { $ne: "superadmin" } };
+    const match: any = { company: ctx.company, role: { $ne: "superadmin" }, is_enabled: { $ne: false } };
     if (ctx.scope === "mine") match._id = ctx.actor._id;
     else if (ctx.filters.employeeId) match._id = new mongoose.Types.ObjectId(ctx.filters.employeeId);
     if (after) match._id = { $gt: after };
@@ -152,14 +157,16 @@ async function visitCalendarRows(ctx: Awaited<ReturnType<typeof context>>, visit
     const ids = employees.map((item) => item._id);
     const histories: any[] = await EmployeeAssignmentHistory.find({ company: ctx.company, employee: { $in: ids }, effectiveFrom: { $lte: data.to }, $or: [{ effectiveTo: null }, { effectiveTo: { $gt: data.from } }] }).sort({ effectiveFrom: -1 }).lean();
     const hasHistory = new Set((await EmployeeAssignmentHistory.distinct("employee", { company: ctx.company, employee: { $in: ids } })).map(calendarId));
+    const fallbackLocationIds = employeeSearch ? [] : [...new Set(employees.filter((item) => !hasHistory.has(calendarId(item)) && !item.deletedAt).map((item) => calendarId(item.officeLocation)).filter(Boolean))];
+    const locations: any[] = fallbackLocationIds.length ? await OfficeLocation.find({ company: ctx.company, _id: { $in: fallbackLocationIds } }).select("name").lean() : [];
     const historiesByEmployee = new Map<string, any[]>();
     for (const history of histories) {
       const key = calendarId(history.employee);
       historiesByEmployee.set(key, [...(historiesByEmployee.get(key) || []), history]);
     }
     const requestMatch = { company: ctx.company, employee: { $in: ids }, fromDate: { $lte: ctx.dates[ctx.dates.length - 1] }, toDate: { $gte: ctx.dates[0] }, status: { $in: ["submitted", "manager_approved", "approved"] } };
-    const leave: any[] = await LeaveRequest.find(requestMatch).select(REQUEST_FIELDS).lean();
-    const wfh: any[] = await RemoteWorkRequest.find(requestMatch).select(REQUEST_FIELDS).lean();
+    const leave: any[] = employeeSearch ? [] : await LeaveRequest.find(requestMatch).select(REQUEST_FIELDS).lean();
+    const wfh: any[] = employeeSearch ? [] : await RemoteWorkRequest.find(requestMatch).select(REQUEST_FIELDS).lean();
     const eventsByDay = new Map<string, Array<{ kind: "leave" | "wfh"; request: any; day: any }>>();
     for (const [kind, requests] of [["leave", leave], ["wfh", wfh]] as const) {
       for (const request of requests) for (const day of kind === "leave" ? request.dayBreakdown || [] : request.dates || []) {
@@ -172,19 +179,24 @@ async function visitCalendarRows(ctx: Awaited<ReturnType<typeof context>>, visit
       let usedFallback = false;
       let missingHistory = false;
       for (const date of ctx.dates) {
-        if (!calendarEmployeeActive(employee, date)) continue;
+        if (employee.is_enabled === false || !calendarEmployeeActive(employee, date)) continue;
         const history = (historiesByEmployee.get(calendarId(employee)) || []).find((item) => effectiveOn(item, date));
-        const organization = history || (!hasHistory.has(calendarId(employee)) && !employee.deletedAt ? fallbackOrganization(employee, data.departments) : null);
+        const organization = history || (!hasHistory.has(calendarId(employee)) && !employee.deletedAt ? fallbackOrganization(employee, data.departments, locations) : null);
         if (!calendarVisible(ctx.actor, ctx.scope, employee, organization, ctx.filters)) continue;
+        if (employeeSearch) { if (visit({ employee: { id: calendarId(employee), name: employee.name || "Employee", code: employee.code || "" } })) return diagnostics; break; }
         if (!history && organization) usedFallback = true;
         if (!organization) missingHistory = true;
         const classification = organization ? data.classify(employee, organization, date) : calendarDayClassification(date, null, null);
-        const events = (eventsByDay.get(`${calendarId(employee)}:${date}`) || []).map(({ kind, request, day }) =>
+        const dailyRequests = eventsByDay.get(`${calendarId(employee)}:${date}`) || [];
+        const events = dailyRequests.map(({ kind, request, day }) =>
           calendarRequestEvent(ctx.actor, ctx.scope, employee, organization, kind, request, day)
         ).filter((event) => event && (ctx.includePending || event.status === "approved"));
+        const remoteCoverage = permanentWfhCoverage(dailyRequests.filter((item) => item.kind === "leave"), classification);
         if (
           classification.requiresAttendance === true &&
           classification.schedule?.defaultWorkMode === "remote" &&
+          remoteCoverage &&
+          (ctx.scope !== "organization" || hasPermission(ctx.actor, PERMISSION_KEYS.VIEW_REMOTE_WORK_REQUESTS)) &&
           !events.some((event: any) => event.kind === "wfh" && event.status === "approved")
         ) {
           events.unshift({
@@ -195,8 +207,8 @@ async function visitCalendarRows(ctx: Awaited<ReturnType<typeof context>>, visit
             code: "",
             fromDate: date,
             toDate: date,
-            portion: "full",
-            units: 1,
+            portion: remoteCoverage.portion,
+            units: remoteCoverage.units,
             unit: "days",
             reason: "Assigned through the effective work schedule",
             canApprove: false,
@@ -275,40 +287,62 @@ export async function getCalendarDayService(req: any, res: Response, next: NextF
 
 export async function listCalendarEmployeesService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = await context(req, true);
+    const rangeSearch = req.query.fromDate !== undefined || req.query.toDate !== undefined;
+    const ctx = await context(req, !rangeSearch);
     const items: any[] = [];
-    await visitCalendarRows(ctx, (row) => { items.push(row.employee); return items.length >= 30; });
+    await visitCalendarRows(ctx, (row) => { items.push(row.employee); return items.length >= 30; }, true);
     return res.json({ success: true, data: items });
   } catch (error) { next(error); }
 }
 
 export async function getCalendarOptionsService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = await context(req);
+    let clock: { today: string; timezone: string; range: { fromDate: string; toDate: string } } | undefined;
+    if (req.query.fromDate === undefined && req.query.toDate === undefined) {
+      const actor = getEmployeeRequestActor(req);
+      if (actor.role === "superadmin") throw generateError("The workforce calendar is available to company accounts only", 403);
+      const company = resolveEmployeeRequestCompanyId(actor, req.query.companyId, "calendar");
+      const now = new Date();
+      let current = await resolveEmployeeDayContext({ companyId: company, employeeId: actor._id, attendanceDate: now.toISOString().slice(0, 10) });
+      let timezone = current.timezone || "UTC";
+      const localDate = dateInZone(now, timezone);
+      if (localDate !== current.attendanceDate) {
+        current = await resolveEmployeeDayContext({ companyId: company, employeeId: actor._id, attendanceDate: localDate });
+        timezone = current.timezone || timezone;
+      }
+      const today = dateInZone(now, timezone), fromDate = `${today.slice(0, 7)}-01`;
+      const end = new Date(`${fromDate}T00:00:00Z`); end.setUTCMonth(end.getUTCMonth() + 1); end.setUTCDate(0);
+      clock = { today, timezone, range: { fromDate, toDate: end.toISOString().slice(0, 10) } };
+    }
+    const ctx = await context(clock ? { ...req, query: { ...req.query, ...clock.range } } : req);
     const scopes: CalendarScope[] = ["mine"];
-    const reportee = await User.exists({ company: ctx.company, reportingManager: ctx.actor._id, deletedAt: null, _id: { $ne: ctx.actor._id } });
+    const reportee = await User.exists({ company: ctx.company, reportingManager: ctx.actor._id, deletedAt: null, is_enabled: { $ne: false }, _id: { $ne: ctx.actor._id } });
     const historicalReportee = await EmployeeAssignmentHistory.exists({ company: ctx.company, reportingManager: ctx.actor._id, effectiveFrom: { $lte: parseAttendanceDate(ctx.dates[ctx.dates.length - 1]).date }, $or: [{ effectiveTo: null }, { effectiveTo: { $gt: parseAttendanceDate(ctx.dates[0]).date } }] });
     if (reportee || historicalReportee) scopes.push("reportees");
     if (canUseOrganizationCalendar(ctx.actor)) scopes.push("organization");
-    const allDepartments: any[] = await Department.find({ company: ctx.company }).select("departmentName teams").sort({ departmentName: 1 }).lean();
+    const allDepartments: any[] = scopes.length > 1 ? await Department.find({ company: ctx.company, deletedAt: null }).select("departmentName teams").sort({ departmentName: 1 }).lean() : [];
     const reporteeAssignments: any[] = scopes.includes("reportees") && !scopes.includes("organization")
       ? await EmployeeAssignmentHistory.find({ company: ctx.company, reportingManager: ctx.actor._id, effectiveFrom: { $lte: parseAttendanceDate(ctx.dates[ctx.dates.length - 1]).date }, $or: [{ effectiveTo: null }, { effectiveTo: { $gt: parseAttendanceDate(ctx.dates[0]).date } }] }).select("department departmentNameSnapshot teamId officeLocation").lean() : [];
     const currentReportees: any[] = scopes.includes("reportees") && !scopes.includes("organization")
-      ? await User.find({ company: ctx.company, reportingManager: ctx.actor._id, deletedAt: null }).select("department team officeLocation").lean() : [];
+      ? await User.find({ company: ctx.company, reportingManager: ctx.actor._id, deletedAt: null, is_enabled: { $ne: false } }).select("department team officeLocation").lean() : [];
     const departmentAllowed = (department: any) => {
       if (!scopes.includes("organization")) return reporteeAssignments.some((item) => calendarId(item.department) === calendarId(department)) || currentReportees.some((item) => String(item.department).toLowerCase() === String(department.departmentName).toLowerCase());
       if (["admin", "hradmin"].includes(ctx.actor.role)) return true;
-      const names = ctx.actor.role === "hr" ? ctx.actor.hrScope?.departments || [] : [ctx.actor.department];
-      return names.some((name: string) => String(name || "").toLowerCase() === String(department.departmentName).toLowerCase());
+      if (ctx.actor.role === "departmenthead") return ctx.actor.calendarDepartments.some((item: any) => calendarId(item) === calendarId(department));
+      const names = ctx.actor.hrScope?.departments || [];
+      return names.some((name: string) => String(name || "").trim().toLowerCase() === String(department.departmentName).trim().toLowerCase());
     };
     const departments = scopes.length > 1 ? allDepartments.filter(departmentAllowed).map((department) => ({
       id: calendarId(department), name: department.departmentName,
-      teams: (department.teams || []).filter((team: any) => ctx.actor.role !== "hr" || !(ctx.actor.hrScope?.teams || []).length || ctx.actor.hrScope.teams.some((name: string) => name.toLowerCase() === team.name.toLowerCase())).map((team: any) => ({ id: calendarId(team), name: team.name })),
+      teams: (department.teams || []).filter((team: any) => team.isActive !== false && (!scopes.includes("organization") || ctx.actor.role !== "hr" || !(ctx.actor.hrScope?.teams || []).length || ctx.actor.hrScope.teams.some((name: string) => name.trim().toLowerCase() === team.name.trim().toLowerCase()))).map((team: any) => ({ id: calendarId(team), name: team.name })),
     })) : [];
-    const locationMatch: any = { company: ctx.company };
+    const locationMatch: any = { company: ctx.company, deletedAt: null, is_active: true };
     if (ctx.actor.role === "hr" && (ctx.actor.hrScope?.officeLocations || []).length) locationMatch._id = { $in: ctx.actor.hrScope.officeLocations };
     if (!scopes.includes("organization")) locationMatch._id = { $in: [...reporteeAssignments, ...currentReportees].map((item) => item.officeLocation).filter(Boolean) };
     const locations = scopes.length > 1 ? (await OfficeLocation.find(locationMatch).select("name").sort({ name: 1 }).lean()).map((location) => ({ id: calendarId(location), name: location.name })) : [];
-    return res.json({ success: true, data: { scopes, departments, locations } });
+    const scopeNotice = ctx.actor.role === "hr" && !canUseOrganizationCalendar(ctx.actor)
+      ? "Organization calendar access is unavailable. Ask an HR Admin to configure your HR department coverage and calendar view permissions. Your own planner and any direct reportees remain available."
+      : undefined;
+    return res.json({ success: true, data: { scopes, departments, locations, ...clock, scopeNotice } });
   } catch (error) { next(error); }
 }

@@ -1,5 +1,6 @@
 import { generateError } from "../../config/Error/functions";
 import { parseAttendanceDate } from "../attendance/employeeDayContext.utils";
+import { confirmedOn } from "../employeeAssignment/probation.utils";
 
 export type LeavePortion = "full" | "first_half" | "second_half";
 
@@ -312,7 +313,7 @@ export function calculateLeaveRequest(input: LeaveCalculationInput) {
   }
 
   const probationRules = rules.map((rule) => String(rule.probationEligibility || "allowed"));
-  if (probationRules.includes("not_allowed")) {
+  if (probationRules.includes("not_allowed") && !confirmedOn(input.confirmationDate, input.fromDate)) {
     throw generateError("This leave type is not available during the configured probation rule", 422);
   }
   if (probationRules.includes("after_confirmation")) {
