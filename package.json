@@ -4,6 +4,9 @@
   "description": "",
   "main": "src/index.ts",
   "scripts": {
+    "departments:indexes:check": "ts-node src/scripts/checkDepartmentUniqueIndexes.ts",
+    "departments:indexes:apply": "ts-node src/scripts/checkDepartmentUniqueIndexes.ts --apply",
+    "test:departments:qa": "ts-node src/services/department/department.qa.test.ts",
     "workforce:schedule-index:check": "ts-node src/scripts/repairWorkScheduleSourceIndex.ts",
     "workforce:schedule-index:repair": "ts-node src/scripts/repairWorkScheduleSourceIndex.ts --apply",
     "test:workforce-qa": "ts-node src/services/workforcePolicy/workforcePolicyQa.test.ts",

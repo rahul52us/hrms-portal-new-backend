@@ -74,9 +74,8 @@ export async function buildEmployeeAssignmentSnapshot(
     department = await withSession<any>(
       Department.findOne({
         company,
-        departmentName: {
-          $regex: new RegExp(`^${escapeRegex(departmentName)}$`, "i"),
-        },
+        deletedAt: null,
+        ...(mongoose.Types.ObjectId.isValid(departmentName) ? { _id: new mongoose.Types.ObjectId(departmentName) } : { departmentName: { $regex: new RegExp(`^${escapeRegex(departmentName)}$`, "i") } }),
       }).lean(),
       options.session
     );

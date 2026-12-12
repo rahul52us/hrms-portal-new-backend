@@ -192,7 +192,7 @@ async function resolveScope(options: {
     const department = await Department.findOne({
       _id: scopeObjectId,
       company: options.company,
-      deletedAt: { $exists: false },
+      deletedAt: null,
     })
       .select("departmentName code")
       .lean();
@@ -206,7 +206,7 @@ async function resolveScope(options: {
   if (options.scopeType === "team") {
     const department = await Department.findOne({
       company: options.company,
-      deletedAt: { $exists: false },
+      deletedAt: null,
       "teams._id": scopeObjectId,
     })
       .select("departmentName teams")
@@ -362,11 +362,21 @@ export async function createPolicyAssignmentService(req: any, res: Response, nex
       scopeIdInput: req.body.scopeId,
     });
     const createAssignment = async () => {
-    if (session) {
+    if (session && resourceType === "timesheet_policy") {
       // Serialize assignments across different policy identities targeting the same company scope.
       await Company.updateOne({ _id: companyObjectId }, { $inc: { __v: 1 } }, { session });
       const activePolicy = await TimesheetPolicy.updateOne({ _id: resourceId, company: companyObjectId, status: "active" }, { $inc: { revision: 1 } }, { session });
       if (!activePolicy.modifiedCount) throw generateError("Timesheet policy is no longer active", 409);
+    }
+    if (scopeType === "department" || scopeType === "team") {
+      // Share the department document's version fence with archive, team mutation and rename.
+      const match: any = { company: companyObjectId, deletedAt: null };
+      if (scopeType === "department") match._id = scope.scopeId;
+      else match.teams = { $elemMatch: { _id: scope.scopeId, isActive: { $ne: false } } };
+      const department: any = await Department.findOneAndUpdate(match, { $inc: { __v: 1 } }, { new: true, session }).select("departmentName code teams").lean();
+      if (!department) throw generateError("Department or active team is no longer available", 409);
+      const team = scopeType === "team" ? department.teams.find((item: any) => String(item._id) === String(scope.scopeId)) : null;
+      scope.scopeNameSnapshot = team ? `${department.departmentName} / ${team.name}` : `${department.departmentName}${department.code ? ` (${department.code})` : ""}`;
     }
     const existingAssignments = await WorkforcePolicyAssignment.find({
       company: companyObjectId,
@@ -425,7 +435,7 @@ export async function createPolicyAssignmentService(req: any, res: Response, nex
     return assignment;
     };
     let assignment: any;
-    if (resourceType === "timesheet_policy") {
+    if (resourceType === "timesheet_policy" || scopeType === "department" || scopeType === "team") {
       session = await mongoose.startSession();
       await session.withTransaction(async () => { assignment = await createAssignment(); });
     } else assignment = await createAssignment();

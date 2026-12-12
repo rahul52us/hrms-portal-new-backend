@@ -3725,6 +3725,7 @@ export async function updateManagedUserPersonalDetailsHandler(req: Request, res:
       personalEmail: req.body.personalEmail,
     };
     // Sync core fields back to User collection.
+    const previousUser = user.toObject({ depopulate: true });
     if (req.body.employeeNumber !== undefined) user.employeeNumber = req.body.employeeNumber;
     if (req.body.designation !== undefined) user.designation = req.body.designation;
     if (req.body.fullName !== undefined) user.name = req.body.fullName;
@@ -3740,13 +3741,23 @@ export async function updateManagedUserPersonalDetailsHandler(req: Request, res:
     if (req.body.state !== undefined) user.state = req.body.state;
     if (req.body.country !== undefined) user.country = req.body.country;
     if (req.body.postalCode !== undefined) user.postalCode = req.body.postalCode;
-    if (req.body.department !== undefined) user.department = req.body.department;
+    if (req.body.department !== undefined) {
+      const value = normalizeText(req.body.department);
+      if (!value) throw generateError("Department is required", 422);
+      const department = await Department.findOne({ company: user.company, deletedAt: null, ...(mongoose.Types.ObjectId.isValid(value) ? { _id: value } : { departmentName: new RegExp(`^${escapeRegex(value)}$`, "i") }) });
+      if (!department) throw generateError("Select an active department in this company", 422);
+      user.department = department.departmentName;
+      if (user.team && !(department.teams || []).some(team => team.isActive !== false && normalizeText(team.name).toLowerCase() === normalizeText(user.team).toLowerCase())) user.team = "";
+    }
     if (req.body.officeLocation !== undefined) user.officeLocation = req.body.officeLocation;
 
     photoChange = await prepareProfilePhoto(user, actor._id, req.body.pic, req.body.expectedPhotoUrl);
     await mongoose.connection.transaction(async (session) => {
       await saveUserWithProfilePhoto(user, photoChange, actor._id, session);
       await profile!.save({ session });
+      if ((["department", "officeLocation", "designation", "team"] as const).some(key => String(previousUser[key] || "") !== String(user[key] || ""))) {
+        await recordEmployeeAssignmentChange({ user, previousUser, changedBy: String(actor._id), source: "employee_profile", changeReason: "Employee profile assignment updated", session });
+      }
     });
 
     return res.status(200).json({ success: true, data: profile });

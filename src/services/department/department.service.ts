@@ -5,12 +5,6 @@ import Department from "../../schemas/Department/Department.schema";
 import User from "../../schemas/User/User";
 import OfficeLocation from "../../schemas/OfficeLocation/OfficeLocation.schema";
 import { generateError } from "../../config/Error/functions";
-import {
-  archive_department_repo,
-  create_department_repo,
-  get_departments_repo,
-  update_department_repo,
-} from "../../repository/department/department.respository";
 import { ensureCompanyManagementAccess } from "../company/utils/activityGuards";
 import { ensurePermission, PERMISSION_KEYS } from "../permissions/permission.utils";
 import {
@@ -19,6 +13,9 @@ import {
   recordEmployeeAssignmentChange,
 } from "../employeeAssignment/employeeAssignment.service";
 import { isUserAccountActive } from "../auth/utils/userAccountStatus";
+import WorkforceAssignment from "../../schemas/WorkforcePolicy/WorkforcePolicyAssignment.schema";
+import { departmentDuplicateError, departmentInput, departmentMemberMatch, exactDepartmentText, validDepartmentId } from "./departmentIdentity.utils";
+import { ensureTeamUnused, liveDepartmentPolicies, syncDepartmentRename, syncTeamRename } from "./departmentDependencies.service";
 
 const getScopedCompanyId = (req: any) => {
   const role = String(
@@ -51,8 +48,8 @@ const getRequesterRole = (req: any) =>
 
 const ensureDepartmentMutationAllowed = (req: any) => {
   const role = getRequesterRole(req);
-  if (!["superadmin", "admin"].includes(role)) {
-    throw generateError("Only superadmin or admin can manage departments", 403);
+  if (!["superadmin", "admin", "hradmin"].includes(role)) {
+    throw generateError("Only superadmin, admin or HR Admin can manage departments", 403);
   }
 };
 
@@ -73,7 +70,14 @@ const normalizeRole = (value: unknown) =>
     .replace(/^hr[-\s]?admin$/i, "hradmin")
     .replace(/^hr[-\s]?executive$/i, "hr");
 
-const isManagerRole = (role: unknown) => /^l\d+[-\s]?manager$/i.test(normalizeRole(role));
+const isManagerRole = (role: unknown) => ["manager", "departmenthead"].includes(normalizeRole(role)) || /^l\d+[-\s]?manager$/i.test(normalizeRole(role));
+
+async function ensureUniqueDepartment(company: any, input: any, exclude?: any, session?: mongoose.ClientSession) {
+  const alternatives = [input.departmentName && { departmentName: exactDepartmentText(input.departmentName) }, input.code && { code: exactDepartmentText(input.code) }].filter(Boolean);
+  if (await Department.exists({ company, deletedAt: null, ...(exclude ? { _id: { $ne: exclude } } : {}), $or: alternatives }).session(session || null)) {
+    throw generateError("An active department with this name or code already exists in this company", 409);
+  }
+}
 
 const toPlainDepartment = (department: any) =>
   typeof department?.toObject === "function" ? department.toObject() : department;
@@ -123,35 +127,20 @@ const enrichDepartmentsWithStats = async (companyId: string, departments: any[])
 
   const users = await User.find({
     company: new mongoose.Types.ObjectId(companyId),
-    department: { $in: departmentNames },
-    deletedAt: { $exists: false },
+    $or: plainDepartments.map(departmentMemberMatch),
+    deletedAt: null,
   })
-    .select("department role is_enabled password")
+    .select("_id department role is_enabled password")
     .lean();
 
-  const statsByDepartment = users.reduce<Record<string, any>>((acc, user: any) => {
-    const key = normalizeText(user.department);
-    if (!acc[key]) {
-      acc[key] = {
-        employeeCount: 0,
-        activeEmployeeCount: 0,
-        managerCount: 0,
-      };
-    }
-
-    acc[key].employeeCount += 1;
-    if (isUserAccountActive(user)) {
-      acc[key].activeEmployeeCount += 1;
-    }
-    if (isManagerRole(user.role)) {
-      acc[key].managerCount += 1;
-    }
-
-    return acc;
-  }, {});
+  const candidateIds = [...users.map(user => user._id), ...plainDepartments.map(d => d.departmentHead?._id || d.departmentHead).filter(Boolean)];
+  const reportingManagers = new Set((await User.distinct("reportingManager", { company: new mongoose.Types.ObjectId(companyId), deletedAt: null, reportingManager: { $in: candidateIds } })).map(String));
 
   return plainDepartments.map((department) => {
-    const stats = statsByDepartment[normalizeText(department.departmentName)] || {};
+    const matchingUsers = users.filter(user => exactDepartmentText(department.departmentName).test(String(user.department)) || String(user.department) === String(department._id));
+    const managerIds = new Set(matchingUsers.filter(user => isManagerRole(user.role) || reportingManagers.has(String(user._id))).map(user => String(user._id)));
+    if (department.departmentHead) managerIds.add(String(department.departmentHead._id || department.departmentHead));
+    const stats = { employeeCount: matchingUsers.length, activeEmployeeCount: matchingUsers.filter(isUserAccountActive).length, managerCount: managerIds.size };
     const teams = serializeDepartmentTeams(department.teams);
     return {
       ...department,
@@ -165,7 +154,7 @@ const enrichDepartmentsWithStats = async (companyId: string, departments: any[])
   });
 };
 
-const findDepartmentForMutation = async (req: any, id: string) => {
+const findDepartmentForMutation = async (req: any, id: string, allowIncompleteIdentity = false) => {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw generateError("Invalid department id", 400);
   }
@@ -185,6 +174,8 @@ const findDepartmentForMutation = async (req: any, id: string) => {
     actionLabel: "manage departments for this company",
     allowSuperadminWithoutCompany: false,
   });
+
+  if (!allowIncompleteIdentity && (!normalizeText(department.departmentName) || !normalizeText(department.code))) throw generateError("This department has an incomplete name or code. Edit the department to repair it before managing teams or archiving.", 409);
 
   return department;
 };
@@ -241,7 +232,7 @@ const getPopulatedDepartment = (id: string) =>
 
 const syncCompanyDepartmentNames = async (
   companyId: string,
-  options: { add?: string; remove?: string }
+  options: { add?: string; remove?: string; session?: mongoose.ClientSession }
 ) => {
   if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
     return;
@@ -255,43 +246,45 @@ const syncCompanyDepartmentNames = async (
       company: new mongoose.Types.ObjectId(companyId),
       departmentName: removeName,
       deletedAt: null,
-    }).lean();
+    }).session(options.session || null).lean();
 
     if (!remainingDepartment) {
       await Company.findByIdAndUpdate(companyId, {
-        $pull: { departments: removeName },
-      });
+        $pull: { departments: exactDepartmentText(removeName) },
+      }, { session: options.session });
     }
   }
 
   if (addName) {
     await Company.findByIdAndUpdate(companyId, {
       $addToSet: { departments: addName },
-    });
+    }, { session: options.session });
   }
 };
 
-const getDepartmentArchiveImpact = async (department: any) => {
+const getDepartmentArchiveImpact = async (department: any, session?: mongoose.ClientSession) => {
   const departmentName = normalizeText(department?.departmentName);
   const exactDepartmentName = new RegExp(`^${escapeRegex(departmentName)}$`, "i");
 
-  const [assignedEmployees, scopedHrUsers] = await Promise.all([
+  const [assignedEmployees, scopedHrUsers, policyAssignments] = await Promise.all([
     User.countDocuments({
       company: department.company,
-      department: exactDepartmentName,
+      ...departmentMemberMatch(department),
       deletedAt: null,
-    }),
+    }).session(session || null),
     User.countDocuments({
       company: department.company,
       "hrScope.departments": exactDepartmentName,
       deletedAt: null,
-    }),
+    }).session(session || null),
+    WorkforceAssignment.countDocuments(liveDepartmentPolicies(department)).session(session || null),
   ]);
 
   const teams = getDepartmentTeams(department);
   const activeTeams = teams.filter((team: any) => team?.isActive !== false).length;
   const hasDepartmentHead = Boolean(department?.departmentHead);
   const blockers = [
+    policyAssignments > 0 ? { key: "policyAssignments", count: policyAssignments, label: "Active or scheduled workforce policy assignments", resolution: "End or replace department and team policy assignments in Workforce Policies before archiving." } : null,
     assignedEmployees > 0
       ? {
           key: "employees",
@@ -330,6 +323,7 @@ const getDepartmentArchiveImpact = async (department: any) => {
       teams: teams.length,
       activeTeams,
       hrScopes: scopedHrUsers,
+      policyAssignments,
     },
     blockers,
     canArchive: blockers.length === 0,
@@ -343,15 +337,11 @@ const getDepartmentArchiveImpact = async (department: any) => {
 
 const getDepartmentTransferPreview = async (department: any) => {
   const departmentName = normalizeText(department?.departmentName);
-  const exactDepartmentName = new RegExp(
-    `^${escapeRegex(departmentName)}$`,
-    "i"
-  );
 
   const [employees, destinations] = await Promise.all([
     User.find({
       company: department.company,
-      department: exactDepartmentName,
+      ...departmentMemberMatch(department),
       deletedAt: null,
     })
       .select(
@@ -412,8 +402,7 @@ export const createDepartmentService = async (
   try {
     ensureDepartmentMutationAllowed(req);
     const company = getScopedCompanyId(req);
-    const departmentName = String(req.body.departmentName || "").trim();
-    const code = String(req.body.code || "").trim();
+    const input = departmentInput(req.body, true);
 
     if (!company) {
       return res.status(422).send({
@@ -438,13 +427,12 @@ export const createDepartmentService = async (
       allowSuperadminWithoutCompany: false,
     });
 
-    const department = await create_department_repo({
-      company,
-      departmentName,
-      code,
+    let department: any;
+    await mongoose.connection.transaction(async session => {
+      await ensureUniqueDepartment(company, input, undefined, session);
+      [department] = await Department.create([{ company, ...input }], { session });
+      await syncCompanyDepartmentNames(company, { add: input.departmentName, session });
     });
-
-    await syncCompanyDepartmentNames(company, { add: departmentName });
 
     return res.status(201).send({
       status: "success",
@@ -452,7 +440,7 @@ export const createDepartmentService = async (
       message: "Created successfully",
     });
   } catch (err) {
-    next(err);
+    next(departmentDuplicateError(err));
   }
 };
 
@@ -464,69 +452,23 @@ export const updateDepartmentService = async (
 ) => {
   try {
     ensureDepartmentMutationAllowed(req);
-    const { id } = req.params;
-    const existingDepartment = await Department.findOne({
-      _id: id,
-      deletedAt: null,
+    const id = validDepartmentId(req.params.id);
+    const input = departmentInput(req.body);
+    const existingDepartment = await findDepartmentForMutation(req, id, true);
+    if (req.body.companyId && String(req.body.companyId) !== String(existingDepartment.company)) throw generateError("Department company cannot be changed", 403);
+    await mongoose.connection.transaction(async session => {
+      await ensureUniqueDepartment(existingDepartment.company, input, existingDepartment._id, session);
+      const oldName = existingDepartment.departmentName;
+      existingDepartment.set(input);
+      await existingDepartment.save({ session });
+      if (input.departmentName && input.departmentName !== oldName) {
+        await syncDepartmentRename(existingDepartment, oldName, session);
+        await syncCompanyDepartmentNames(String(existingDepartment.company), { remove: oldName, add: input.departmentName, session });
+      }
+      else if (input.code) await WorkforceAssignment.updateMany({ ...liveDepartmentPolicies(existingDepartment), scopeType: "department", scopeId: existingDepartment._id }, { $set: { scopeNameSnapshot: `${existingDepartment.departmentName} (${existingDepartment.code})` } }, { session });
     });
-
-    if (!existingDepartment) {
-      return res.status(404).send({
-        status: "error",
-        data: null,
-        message: "Department not found",
-      });
-    }
-
-    const nextDepartmentName = req.body.departmentName
-      ? String(req.body.departmentName).trim()
-      : undefined;
-    const nextCode = req.body.code ? String(req.body.code).trim() : undefined;
-
-    await ensureCompanyManagementAccess({
-      actor: req.bodyData || req.user,
-      requestedCompanyId: String(existingDepartment.company || ""),
-      actionLabel: "manage departments for this company",
-      allowSuperadminWithoutCompany: false,
-    });
-
-    const updated = await update_department_repo(id, {
-      ...req.body,
-      ...(typeof nextDepartmentName === "string"
-        ? { departmentName: nextDepartmentName }
-        : {}),
-      ...(typeof nextCode === "string" ? { code: nextCode } : {}),
-    });
-
-    if (!updated) {
-      return res.status(404).send({
-        status: "error",
-        data: null,
-        message: "Department not found",
-      });
-    }
-
-    if (
-      nextDepartmentName &&
-      nextDepartmentName !== String(existingDepartment.departmentName || "")
-    ) {
-      await syncCompanyDepartmentNames(String(updated.company), {
-        remove: String(existingDepartment.departmentName || ""),
-        add: nextDepartmentName,
-      });
-
-      await User.updateMany(
-        {
-          company: updated.company,
-          department: String(existingDepartment.departmentName || ""),
-          deletedAt: { $exists: false },
-        },
-        {
-          department: nextDepartmentName,
-          updatedAt: new Date(),
-        }
-      );
-    }
+    const updated = await getPopulatedDepartment(id);
+    if (!updated) throw generateError("Department not found", 404);
 
     return res.status(200).send({
       status: "success",
@@ -534,7 +476,7 @@ export const updateDepartmentService = async (
       message: "Updated successfully",
     });
   } catch (err) {
-    next(err);
+    next(departmentDuplicateError(err));
   }
 };
 
@@ -582,30 +524,18 @@ export const archiveDepartmentService = async (
     }
 
     const department = await findDepartmentForMutation(req, id);
-    const impact = await getDepartmentArchiveImpact(department);
-
-    if (!impact.canArchive) {
-      return res.status(409).send({
-        status: "error",
-        data: impact,
-        message: "Resolve department dependencies before archiving",
-      });
-    }
-
-    const archivedAt = new Date();
-    const archived = await archive_department_repo(id, {
-      deletedAt: archivedAt,
-      archivedBy: requesterId,
-      archiveReason: reason,
+    await mongoose.connection.transaction(async session => {
+      const impact = await getDepartmentArchiveImpact(department, session);
+      if (!impact.canArchive) {
+        const error = generateError("Resolve department dependencies before archiving", 409); error.data = impact; throw error;
+      }
+      department.deletedAt = new Date();
+      department.archivedBy = requesterId as any;
+      department.archiveReason = reason;
+      await department.save({ session });
+      await syncCompanyDepartmentNames(String(department.company), { remove: department.departmentName, session });
     });
-
-    if (!archived) {
-      throw generateError("Department not found or already archived", 404);
-    }
-
-    await syncCompanyDepartmentNames(String(department.company), {
-      remove: String(department.departmentName || ""),
-    });
+    const archived = department;
 
     return res.status(200).send({
       status: "success",
@@ -686,13 +616,9 @@ export const transferDepartmentEmployeesService = async (
       throw generateError("Select a valid destination department", 400);
     }
 
-    const exactDepartmentName = new RegExp(
-      `^${escapeRegex(normalizeText(department.departmentName))}$`,
-      "i"
-    );
     const employees = await User.find({
       company: department.company,
-      department: exactDepartmentName,
+      ...departmentMemberMatch(department),
       deletedAt: null,
     });
 
@@ -839,7 +765,7 @@ export const transferDepartmentEmployeesService = async (
         throw generateError("Destination department not found", 400);
       }
 
-      const sourceTeam = sourceTeamByName.get(
+      const sourceTeam = sourceTeams.find((team: any) => String(team._id) === normalizeText(employee.team)) || sourceTeamByName.get(
         normalizeText(employee.team).toLowerCase()
       );
       const mapping =
@@ -1070,7 +996,7 @@ export const assignDepartmentHeadService = async (
     const user = await User.findOne({
       _id: new mongoose.Types.ObjectId(departmentHeadId),
       company: department.company,
-      deletedAt: { $exists: false },
+      deletedAt: null,
     });
 
     if (!user) {
@@ -1078,7 +1004,7 @@ export const assignDepartmentHeadService = async (
     }
 
     const targetRole = normalizeRole(user.role);
-    if (["admin", "superadmin"].includes(targetRole)) {
+    if (["admin", "superadmin", "hradmin"].includes(targetRole)) {
       throw generateError("Choose an employee or manager, not an admin account", 400);
     }
 
@@ -1124,8 +1050,7 @@ export const assignDepartmentHeadService = async (
         }
       }
 
-      user.department = normalizeText(department.departmentName);
-      user.role = "departmenthead";
+      if (targetRole !== "hr" && targetRole !== "hradmin") user.role = "departmenthead";
       user.updatedAt = new Date();
       await user.save({ session });
       await recordEmployeeAssignmentChange({
@@ -1172,6 +1097,7 @@ export const addDepartmentTeamService = async (
     if (!name) {
       throw generateError("Team name is required", 400);
     }
+    if (req.body?.isActive !== undefined && typeof req.body.isActive !== "boolean") throw generateError("isActive must be a boolean", 422);
 
     const department = await findDepartmentForMutation(req, id);
     if (findDuplicateTeam(department, name)) {
@@ -1211,6 +1137,7 @@ export const updateDepartmentTeamService = async (
   try {
     ensureDepartmentMutationAllowed(req);
     const { id, teamId } = req.params;
+    validDepartmentId(teamId, "team id");
     const department = await findDepartmentForMutation(req, id);
     const team = findTeamById(department, teamId);
 
@@ -1234,34 +1161,24 @@ export const updateDepartmentTeamService = async (
       throw generateError("Team already exists in this department", 400);
     }
 
-    team.name = nextName;
-    if (Object.prototype.hasOwnProperty.call(req.body || {}, "code")) {
-      team.code = normalizeText(req.body?.code);
-    }
-    if (Object.prototype.hasOwnProperty.call(req.body || {}, "description")) {
-      team.description = normalizeText(req.body?.description);
-    }
-    if (Object.prototype.hasOwnProperty.call(req.body || {}, "isActive")) {
-      team.isActive = req.body?.isActive !== false;
-    }
-    team.updatedAt = new Date();
+    if (req.body?.isActive !== undefined && typeof req.body.isActive !== "boolean") throw generateError("isActive must be a boolean", 422);
+    await mongoose.connection.transaction(async session => {
+      if (req.body?.isActive === false && team.isActive !== false) await ensureTeamUnused(department, team, session);
+      team.name = nextName;
+      if (Object.prototype.hasOwnProperty.call(req.body || {}, "code")) {
+        team.code = normalizeText(req.body?.code);
+      }
+      if (Object.prototype.hasOwnProperty.call(req.body || {}, "description")) {
+        team.description = normalizeText(req.body?.description);
+      }
+      if (Object.prototype.hasOwnProperty.call(req.body || {}, "isActive")) {
+        team.isActive = req.body?.isActive !== false;
+      }
+      team.updatedAt = new Date();
 
-    await department.save();
-
-    if (oldName && nextName && oldName !== nextName) {
-      await User.updateMany(
-        {
-          company: department.company,
-          department: String(department.departmentName || ""),
-          team: oldName,
-          deletedAt: { $exists: false },
-        },
-        {
-          team: nextName,
-          updatedAt: new Date(),
-        }
-      );
-    }
+      await department.save({ session });
+      if (oldName !== nextName) await syncTeamRename(department, team, oldName, session);
+    });
 
     const updated = await getPopulatedDepartment(id);
 
@@ -1284,6 +1201,7 @@ export const deleteDepartmentTeamService = async (
   try {
     ensureDepartmentMutationAllowed(req);
     const { id, teamId } = req.params;
+    validDepartmentId(teamId, "team id");
     const department = await findDepartmentForMutation(req, id);
     const team = findTeamById(department, teamId);
 
@@ -1291,21 +1209,13 @@ export const deleteDepartmentTeamService = async (
       throw generateError("Team not found", 404);
     }
 
-    const assignedUsers = await User.countDocuments({
-      company: department.company,
-      department: String(department.departmentName || ""),
-      team: normalizeText(team.name),
-      deletedAt: { $exists: false },
+    await mongoose.connection.transaction(async session => {
+      await ensureTeamUnused(department, team, session);
+      (department as any).teams = getDepartmentTeams(department).filter(
+        (item: any) => String(item?._id || "") !== String(teamId)
+      );
+      await department.save({ session });
     });
-
-    if (assignedUsers > 0) {
-      throw generateError("This team has assigned employees. Move employees before deleting it.", 400);
-    }
-
-    (department as any).teams = getDepartmentTeams(department).filter(
-      (item: any) => String(item?._id || "") !== String(teamId)
-    );
-    await department.save();
 
     const updated = await getPopulatedDepartment(id);
 
@@ -1328,8 +1238,11 @@ export const getDepartmentsService = async (
   try {
     const role = getRequesterRole(req);
     const company = getScopedCompanyId(req);
-    const page = Number(req.query.page) || 1;
-    const limit = Number(req.query.limit) || 10;
+    const page = req.query.page === undefined ? 1 : Number(req.query.page);
+    const limit = req.query.limit === undefined ? 20 : Number(req.query.limit);
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw generateError("Invalid department pagination: page must be positive and limit must be 1-100", 400);
+    const search = normalizeText(req.query.search);
+    if (search.length > 100) throw generateError("Department search is too long", 400);
 
     ensurePermission(
       req.bodyData || req.user,
@@ -1358,93 +1271,21 @@ export const getDepartmentsService = async (
       });
     }
 
-    if (role === "departmenthead") {
-      const actorDepartment = String(req.bodyData?.department || req.user?.department || "").trim();
-      if (!actorDepartment) {
-        throw generateError("Department head is missing department scope", 403);
-      }
-
-      const normalizedDepartment = actorDepartment.toLowerCase();
-      const data = await Department.find({
-        company,
-        deletedAt: null,
-        $or: [
-          { departmentName: { $regex: `^${escapeRegex(actorDepartment)}$`, $options: "i" } },
-          { code: { $regex: `^${escapeRegex(actorDepartment)}$`, $options: "i" } },
-        ],
-      })
-        .populate("departmentHead", "name username role department")
-        .limit(limit)
-        .skip((page - 1) * limit)
-        .sort({ createdAt: -1 });
-      const enrichedData = await enrichDepartmentsWithStats(company, data);
-
-      return res.status(200).send({
-        status: "success",
-        data: enrichedData,
-        pagination: {
-          total: enrichedData.length,
-          page,
-          limit,
-          totalPages: enrichedData.length ? 1 : 0,
-        },
-      });
+    const match: any = { company, deletedAt: null };
+    if (role === "departmenthead") match.departmentHead = getRequesterId(req);
+    if (role === "hr") match.$or = [{ departmentName: { $in: getHrScopeDepartments(req).map(exactDepartmentText) } }, { departmentHead: getRequesterId(req) }];
+    if (search) {
+      const pattern = new RegExp(escapeRegex(search), "i");
+      match.$and = [{ $or: [{ departmentName: pattern }, { code: pattern }] }];
     }
-
-    if (role === "hr") {
-      const scopedDepartments = getHrScopeDepartments(req);
-
-      if (scopedDepartments.length === 0) {
-        return res.status(200).send({
-          status: "success",
-          data: [],
-          pagination: {
-            total: 0,
-            page,
-            limit,
-            totalPages: 0,
-          },
-        });
-      }
-
-      const scopedDepartmentRegexes = scopedDepartments.map(
-        (department) => new RegExp(`^${escapeRegex(department)}$`, "i")
-      );
-      const match = {
-        company,
-        deletedAt: null,
-        departmentName: { $in: scopedDepartmentRegexes },
-      };
-      const [data, total] = await Promise.all([
-        Department.find(match)
-          .populate("departmentHead", "name username role department")
-          .skip((page - 1) * limit)
-          .limit(limit)
-          .sort({ createdAt: -1 }),
-        Department.countDocuments(match),
-      ]);
-      const enrichedData = await enrichDepartmentsWithStats(company, data);
-
-      return res.status(200).send({
-        status: "success",
-        data: enrichedData,
-        pagination: {
-          total,
-          page,
-          limit,
-          totalPages: Math.ceil(total / limit),
-        },
-      });
-    }
-
-    const data = await get_departments_repo(company, page, limit);
-    const enrichedData = await enrichDepartmentsWithStats(company, data.data || []);
-
-    return res.status(200).send({
-      status: "success",
-      data: enrichedData,
-      pagination: data.pagination,
-    });
+    const [data, total] = await Promise.all([
+      Department.find(match).populate("departmentHead", "name username role department").sort({ departmentName: 1, _id: 1 }).skip((page - 1) * limit).limit(limit),
+      Department.countDocuments(match),
+    ]);
+    const scopeNotice = role === "hr" && !getHrScopeDepartments(req).length && !total
+      ? "Your HR department coverage is not configured. Ask an HR Admin to assign your HR scope. This does not mean the company has no departments."
+      : role === "departmenthead" && !total && !search ? "No active departments currently list you as their head. Ask an HR Admin to review your head assignments." : undefined;
+    return res.status(200).send({ status: "success", data: await enrichDepartmentsWithStats(company, data), scopeNotice, pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } });
   } catch (err) {
     next(err);
   }

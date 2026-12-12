@@ -42,10 +42,15 @@ const DepartmentSchema: Schema<DepartmentI> = new Schema<DepartmentI>({
   departmentName: {
     type: String,
     required: true,
+    trim: true,
+    maxlength: 120,
   },
   code: {
     type: String,
     required: true,
+    trim: true,
+    uppercase: true,
+    maxlength: 60,
   },
   departmentHead: {
     type: mongoose.Schema.Types.ObjectId,
@@ -69,9 +74,14 @@ const DepartmentSchema: Schema<DepartmentI> = new Schema<DepartmentI>({
   },
   createdAt: {
     type: Date,
-    default: new Date(),
+    default: Date.now,
   },
-});
+}, { optimisticConcurrency: true });
+
+for (const field of ["departmentName", "code"] as const) DepartmentSchema.index(
+  { company: 1, [field]: 1 },
+  { name: `active_department_${field}_unique`, unique: true, partialFilterExpression: { deletedAt: null }, collation: { locale: "en", strength: 2 } }
+);
 
 const Department = mongoose.model<DepartmentI>("Department", DepartmentSchema);
 
