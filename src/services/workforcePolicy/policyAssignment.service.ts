@@ -178,6 +178,7 @@ async function resolveScope(options: {
       _id: scopeObjectId,
       company: options.company,
       deletedAt: null,
+      is_active: true,
     })
       .select("name code")
       .lean();
@@ -378,6 +379,12 @@ export async function createPolicyAssignmentService(req: any, res: Response, nex
       const team = scopeType === "team" ? department.teams.find((item: any) => String(item._id) === String(scope.scopeId)) : null;
       scope.scopeNameSnapshot = team ? `${department.departmentName} / ${team.name}` : `${department.departmentName}${department.code ? ` (${department.code})` : ""}`;
     }
+    if (scopeType === "location") {
+      // Serialize new location assignments with rename/deactivation/delete and asset imports.
+      const office: any = await OfficeLocation.findOneAndUpdate({ _id: scope.scopeId, company: companyObjectId, deletedAt: null, is_active: true }, { $inc: { __v: 1, assetImportFence: 1 } }, { new: true, session }).select("name code").lean();
+      if (!office) throw generateError("Active office location is no longer available", 409);
+      scope.scopeNameSnapshot = `${office.name}${office.code ? ` (${office.code})` : ""}`;
+    }
     const existingAssignments = await WorkforcePolicyAssignment.find({
       company: companyObjectId,
       resourceType,
@@ -435,7 +442,7 @@ export async function createPolicyAssignmentService(req: any, res: Response, nex
     return assignment;
     };
     let assignment: any;
-    if (resourceType === "timesheet_policy" || scopeType === "department" || scopeType === "team") {
+    if (resourceType === "timesheet_policy" || scopeType === "department" || scopeType === "team" || scopeType === "location") {
       session = await mongoose.startSession();
       await session.withTransaction(async () => { assignment = await createAssignment(); });
     } else assignment = await createAssignment();

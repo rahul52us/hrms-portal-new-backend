@@ -28,7 +28,7 @@ export function calendarOrganizationAccess(actor: any, organization: any) {
   if (["admin", "hradmin"].includes(role)) return true;
   const department = normalized(organization?.departmentNameSnapshot);
   if (role === "departmenthead") {
-    // Calendar requests resolve actual head relationships once; other modules keep their existing scope.
+    // Consumers may resolve actual head relationships once per request.
     if (Array.isArray(actor.calendarDepartments)) {
       const departmentId = calendarId(organization?.department);
       return actor.calendarDepartments.some((item: any) => departmentId

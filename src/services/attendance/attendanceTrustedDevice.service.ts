@@ -3,7 +3,10 @@ import { NextFunction, Response } from "express";
 import mongoose from "mongoose";
 import { generateError } from "../../config/Error/functions";
 import AttendanceTrustedDevice from "../../schemas/Attendance/AttendanceTrustedDevice.schema";
+import User from "../../schemas/User/User";
+import { getEmployeeRequestActor, resolveEmployeeRequestCompanyId } from "../leave/leaveAccess.utils";
 import { ensurePermission, PERMISSION_KEYS } from "../permissions/permission.utils";
+import { attendanceScopeMatch, resolveAttendanceActorScope } from "./attendanceAccess.service";
 import { requestClientIp } from "./attendancePunchAccess.utils";
 
 function text(value: unknown) {
@@ -28,20 +31,18 @@ function employeeActor(req: any) {
   };
 }
 
-function managementActor(req: any) {
-  const source = actor(req);
+async function managementActor(req: any) {
+  const source = getEmployeeRequestActor(req);
   ensurePermission(
     source,
     PERMISSION_KEYS.MANAGE_WORKFORCE_POLICIES,
     "You do not have permission to manage trusted attendance devices"
   );
-  const role = text(source?.role).toLowerCase();
-  const requestedCompany = role === "superadmin"
-    ? req.query?.companyId || req.body?.companyId
-    : source?.company || source?.companyId;
+  const companyId = resolveEmployeeRequestCompanyId(source, req.query?.companyId || req.body?.companyId, "trusted attendance device");
   return {
-    actorId: objectId(req?.userId || source?._id, "authenticated user"),
-    companyId: objectId(requestedCompany, "company"),
+    actorId: source._id,
+    companyId,
+    actor: await resolveAttendanceActorScope(source, companyId),
   };
 }
 
@@ -142,7 +143,7 @@ export async function registerAttendanceTrustedDeviceService(req: any, res: Resp
 
 export async function listAttendanceTrustedDevicesService(req: any, res: Response, next: NextFunction) {
   try {
-    const identity = managementActor(req);
+    const identity = await managementActor(req);
     const page = Math.max(1, Number(req.query?.page || 1));
     const limit = Math.min(100, Math.max(1, Number(req.query?.limit || 25)));
     const status = text(req.query?.status || "all").toLowerCase();
@@ -152,6 +153,16 @@ export async function listAttendanceTrustedDevicesService(req: any, res: Respons
     const match: any = { company: identity.companyId };
     if (status !== "all") match.status = status;
     if (text(req.query?.employeeId)) match.employee = objectId(req.query.employeeId, "employee id");
+    const employeeScope = attendanceScopeMatch(identity.actor, true);
+    if (Object.keys(employeeScope).length) {
+      // Resolve only IDs before device paging/counting; never page company rows and filter afterward.
+      const employees = await User.find({
+        company: identity.companyId,
+        deletedAt: null,
+        $and: [employeeScope, ...(match.employee ? [{ _id: match.employee }] : [])],
+      }).select("_id").lean();
+      match.employee = { $in: employees.map(employee => employee._id) };
+    }
     const [items, total] = await Promise.all([
       AttendanceTrustedDevice.find(match)
         .populate("employee", "name username code designation")
@@ -174,7 +185,7 @@ export async function listAttendanceTrustedDevicesService(req: any, res: Respons
 
 export async function updateAttendanceTrustedDeviceStatusService(req: any, res: Response, next: NextFunction) {
   try {
-    const identity = managementActor(req);
+    const identity = await managementActor(req);
     const deviceId = objectId(req.params.deviceId, "trusted device id");
     const status = text(req.body?.status).toLowerCase();
     const reason = text(req.body?.reason);
@@ -184,6 +195,13 @@ export async function updateAttendanceTrustedDeviceStatusService(req: any, res: 
       .select("employee")
       .lean();
     if (!existing) throw generateError("Trusted device was not found", 404);
+    const employeeScope = attendanceScopeMatch(identity.actor, true);
+    if (Object.keys(employeeScope).length && !await User.exists({
+      company: identity.companyId,
+      _id: existing.employee,
+      deletedAt: null,
+      $and: [employeeScope],
+    })) throw generateError("Trusted device was not found", 404);
     if (status === "trusted" && String(existing.employee) === String(identity.actorId)) {
       throw generateError("You cannot trust your own attendance browser", 409);
     }
@@ -205,7 +223,7 @@ export async function updateAttendanceTrustedDeviceStatusService(req: any, res: 
       set.revokedBy = identity.actorId;
     }
     const device = await AttendanceTrustedDevice.findOneAndUpdate(
-      { _id: deviceId, company: identity.companyId },
+      { _id: deviceId, company: identity.companyId, employee: existing.employee },
       update,
       { new: true, runValidators: true }
     );

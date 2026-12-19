@@ -52,10 +52,13 @@ export const get_office_locations_repo = async (
   company: string,
   page: number,
   limit: number,
-  search?: string
+  search?: string,
+  options: { activeOnly?: boolean; locationIds?: string[] } = {}
 ) => {
   const skip = (page - 1) * limit;
   const match = buildLocationMatch(company, search);
+  if (options.activeOnly) match.is_active = true;
+  if (options.locationIds) match._id = { $in: options.locationIds.map(id => new mongoose.Types.ObjectId(id)) };
 
   const [data, total] = await Promise.all([
     OfficeLocation.find(match)

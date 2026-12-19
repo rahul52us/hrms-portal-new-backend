@@ -134,7 +134,7 @@ async function loadEmployee(company: mongoose.Types.ObjectId, employeeId: unknow
   const employee = await User.findOne({
     _id: objectId(employeeId, "employee id"),
     company,
-    deletedAt: { $exists: false },
+    deletedAt: null,
   })
     .select(
       "_id company name username code role department team officeLocation reportingManager joiningDate confirmationDate employmentEndDate is_enabled"
@@ -1690,6 +1690,7 @@ export async function adjustLeaveBalanceService(req: any, res: Response, next: N
         units,
         transactionType,
         sourceType: "manual",
+        maxNegativeBalance: resolved.rule.negativeBalanceAllowed ? Number(resolved.rule.maxNegativeBalance || 0) : 0,
         effectiveDate,
         idempotencyKey,
         reason,

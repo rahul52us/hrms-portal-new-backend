@@ -191,6 +191,7 @@ export async function postLeaveBalanceTransaction(options: {
   compOffCreditLot?: mongoose.Types.ObjectId | null;
   carryForwardLot?: mongoose.Types.ObjectId | null;
   skipCarryForwardAllocation?: boolean;
+  maxNegativeBalance?: number;
   createdBy: mongoose.Types.ObjectId;
   session: ClientSession;
 }) {
@@ -253,8 +254,14 @@ export async function postLeaveBalanceTransaction(options: {
   await ensureProjection(options.key, options.session);
   const positiveUnits = units > 0 ? units : 0;
   const negativeUnits = units < 0 ? Math.abs(units) : 0;
-  await EmployeeLeaveBalance.updateOne(
-    keyFilter(options.key),
+  const guardedDebit = units < 0 && options.maxNegativeBalance !== undefined;
+  const projectionMatch: any = keyFilter(options.key);
+  if (guardedDebit) {
+    // Atomic floor includes pending leave/encashment reservations; the surrounding transaction rolls back rejected ledger/lot writes.
+    projectionMatch.availableUnits = { $gte: roundUnits(-units - Math.max(0, Number(options.maxNegativeBalance || 0))) };
+  }
+  const projectionUpdate = await EmployeeLeaveBalance.updateOne(
+    projectionMatch,
     {
       $inc: {
         creditedUnits: positiveUnits,
@@ -269,6 +276,9 @@ export async function postLeaveBalanceTransaction(options: {
     },
     { session: options.session }
   );
+  if (guardedDebit && !projectionUpdate.matchedCount) {
+    throw generateError("Adjustment would exceed the leave policy's negative-balance limit. Check available balance and pending requests.", 422);
+  }
 
   for (const restoration of expiredRestorations) {
     const expiryIdempotencyKey = `${options.idempotencyKey}:carry-forward-expiry:${restoration.lot._id}`;

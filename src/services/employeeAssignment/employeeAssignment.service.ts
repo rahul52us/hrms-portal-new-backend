@@ -95,7 +95,7 @@ export async function buildEmployeeAssignmentSnapshot(
 
   if (!officeLocation && officeLocationId) {
     officeLocation = await withSession<any>(
-      OfficeLocation.findOne({ _id: officeLocationId, company })
+      OfficeLocation.findOne({ _id: officeLocationId, company, deletedAt: null })
         .select("name code")
         .lean(),
       options.session

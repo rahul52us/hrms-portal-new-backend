@@ -1993,7 +1993,7 @@ function assertAdminAccess(req: any) {
   }
 
   if (requester.role === "hr" && requester.hrScope.departments.length === 0) {
-    throw generateError("HR department scope is missing", 403);
+    throw generateError("Your HR coverage has not been configured. Ask an HR Admin to assign the departments you manage, then sign in again.", 403);
   }
 
   return requester;
@@ -3749,7 +3749,13 @@ export async function updateManagedUserPersonalDetailsHandler(req: Request, res:
       user.department = department.departmentName;
       if (user.team && !(department.teams || []).some(team => team.isActive !== false && normalizeText(team.name).toLowerCase() === normalizeText(user.team).toLowerCase())) user.team = "";
     }
-    if (req.body.officeLocation !== undefined) user.officeLocation = req.body.officeLocation;
+    if (req.body.officeLocation !== undefined) {
+      const value = normalizeObjectIdLike(req.body.officeLocation);
+      if (!mongoose.Types.ObjectId.isValid(value)) throw generateError("Choose a valid active office location", 422);
+      const office = await OfficeLocation.findOne({ _id: value, company: user.company, deletedAt: null, is_active: true }).select("_id");
+      if (!office) throw generateError("Choose an active office location in this company", 422);
+      user.officeLocation = office._id;
+    }
 
     photoChange = await prepareProfilePhoto(user, actor._id, req.body.pic, req.body.expectedPhotoUrl);
     await mongoose.connection.transaction(async (session) => {

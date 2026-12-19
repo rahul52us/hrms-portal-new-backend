@@ -82,7 +82,7 @@ async function loadEmployee(company: mongoose.Types.ObjectId, employeeId: unknow
   const employee = await User.findOne({
     _id: objectId(employeeId, "employee id"),
     company,
-    deletedAt: { $exists: false },
+    deletedAt: null,
     is_enabled: { $ne: false },
   })
     .select("_id company name username code role department team officeLocation reportingManager joiningDate confirmationDate")

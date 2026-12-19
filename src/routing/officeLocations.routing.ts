@@ -4,6 +4,7 @@ import {
   createOfficeLocationService,
   deleteOfficeLocationService,
   getOfficeLocationsService,
+  getOfficeLocationImpactService,
   updateOfficeLocationService,
 } from "../services/officeLocation/officeLocation.service";
 
@@ -13,5 +14,6 @@ officeLocationRouting.post("/create", authenticate, createOfficeLocationService)
 officeLocationRouting.put("/update/:id", authenticate, updateOfficeLocationService);
 officeLocationRouting.delete("/delete/:id", authenticate, deleteOfficeLocationService);
 officeLocationRouting.get("/list", authenticate, getOfficeLocationsService);
+officeLocationRouting.get("/:id/impact", authenticate, getOfficeLocationImpactService);
 
 export default officeLocationRouting;

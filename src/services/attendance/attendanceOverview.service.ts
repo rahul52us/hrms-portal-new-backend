@@ -34,6 +34,7 @@ import {
 import { hasPermission, PERMISSION_KEYS } from "../permissions/permission.utils";
 import { resolveEmployeeDayContext } from "./employeeDayContext.service";
 import { parseAttendanceDate } from "./employeeDayContext.utils";
+import { attendanceScopeMatch, resolveAttendanceActorScope } from "./attendanceAccess.service";
 import {
   ATTENDANCE_OVERVIEW_STATUSES,
   ATTENDANCE_OVERVIEW_WORK_MODES,
@@ -52,11 +53,6 @@ import {
 
 const EMPLOYEE_FIELDS =
   "_id name username code pic designation company role department team officeLocation reportingManager joiningDate createdAt employmentEndDate deletedAt";
-
-function exactRegex(value: unknown) {
-  const escaped = String(value || "").trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^${escaped}$`, "i");
-}
 
 function validId(value: unknown, label: string) {
   const normalized = String(value || "").trim();
@@ -83,7 +79,7 @@ function assertAttendanceAccess(actor: any) {
   }
 }
 
-function attendanceContext(req: any) {
+async function attendanceContext(req: any) {
   const actor = getEmployeeRequestActor(req);
   assertAttendanceAccess(actor);
   const company = resolveEmployeeRequestCompanyId(actor, req.query?.companyId, "attendance");
@@ -110,7 +106,7 @@ function attendanceContext(req: any) {
     throw generateError("Invalid attendance exception filter", 400);
   }
   return {
-    actor,
+    actor: await resolveAttendanceActorScope(actor, company),
     company,
     attendanceDate,
     at: parseAttendanceDate(attendanceDate).date,
@@ -187,7 +183,7 @@ function requestMap(requests: any[], attendanceDate: string, kind: "leave" | "wf
   return result;
 }
 
-function organizationFilters(ctx: ReturnType<typeof attendanceContext>) {
+function organizationFilters(ctx: Awaited<ReturnType<typeof attendanceContext>>) {
   return {
     employeeId: ctx.filters.employeeId,
     departmentId: ctx.filters.departmentId,
@@ -199,7 +195,7 @@ function organizationFilters(ctx: ReturnType<typeof attendanceContext>) {
 
 export async function getAttendanceOverviewService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = attendanceContext(req);
+    const ctx = await attendanceContext(req);
     const data = await calendarData(ctx.company, [ctx.attendanceDate], {
       includeAttendancePolicy: true,
     });
@@ -467,27 +463,13 @@ export async function getAttendanceOverviewService(req: any, res: Response, next
   }
 }
 
-function scopedHistoryMatch(ctx: ReturnType<typeof attendanceContext>) {
+function scopedHistoryMatch(ctx: Awaited<ReturnType<typeof attendanceContext>>) {
   const match: any = {
     company: ctx.company,
     effectiveFrom: { $lte: ctx.at },
     $or: [{ effectiveTo: null }, { effectiveTo: { $gt: ctx.at } }],
   };
-  if (ctx.actor.role === "departmenthead") {
-    match.departmentNameSnapshot = exactRegex(ctx.actor.department);
-  } else if (ctx.actor.role === "hr") {
-    const departments = (ctx.actor.hrScope?.departments || []).filter(Boolean);
-    const teams = (ctx.actor.hrScope?.teams || []).filter(Boolean);
-    const locations = (ctx.actor.hrScope?.officeLocations || [])
-      .map(idString)
-      .filter(mongoose.Types.ObjectId.isValid)
-      .map((id: string) => new mongoose.Types.ObjectId(id));
-    if (!departments.length) return { ...match, _id: { $exists: false } };
-    match.departmentNameSnapshot = { $in: departments.map(exactRegex) };
-    if (teams.length) match.teamNameSnapshot = { $in: teams.map(exactRegex) };
-    if (locations.length) match.officeLocation = { $in: locations };
-  }
-  return match;
+  return { $and: [match, attendanceScopeMatch(ctx.actor)] };
 }
 
 export async function getAttendanceOverviewOptionsService(
@@ -496,17 +478,15 @@ export async function getAttendanceOverviewOptionsService(
   next: NextFunction
 ) {
   try {
-    const ctx = attendanceContext(req);
-    const allDepartments: any[] = await Department.find({ company: ctx.company })
+    const ctx = await attendanceContext(req);
+    const allDepartments: any[] = await Department.find({ company: ctx.company, deletedAt: null })
       .select("departmentName teams")
       .sort({ departmentName: 1 })
       .lean();
     const departmentNames =
       ctx.actor.role === "hr"
         ? (ctx.actor.hrScope?.departments || []).map((value: any) => String(value).toLowerCase())
-        : ctx.actor.role === "departmenthead"
-          ? [String(ctx.actor.department || "").toLowerCase()]
-          : null;
+        : null;
     const teamNames =
       ctx.actor.role === "hr" && (ctx.actor.hrScope?.teams || []).length
         ? (ctx.actor.hrScope.teams || []).map((value: any) => String(value).toLowerCase())
@@ -514,8 +494,9 @@ export async function getAttendanceOverviewOptionsService(
     const departments = allDepartments
       .filter(
         (department) =>
-          !departmentNames ||
-          departmentNames.includes(String(department.departmentName || "").toLowerCase())
+          ctx.actor.role === "departmenthead"
+            ? ctx.actor.calendarDepartments.some((headed: any) => idString(headed) === idString(department))
+            : !departmentNames || departmentNames.includes(String(department.departmentName || "").toLowerCase())
       )
       .map((department) => ({
         id: idString(department),
@@ -523,7 +504,7 @@ export async function getAttendanceOverviewOptionsService(
         teams: (department.teams || [])
           .filter(
             (team: any) =>
-              !teamNames || teamNames.includes(String(team.name || "").toLowerCase())
+              team.isActive !== false && (!teamNames || teamNames.includes(String(team.name || "").toLowerCase()))
           )
           .map((team: any) => ({ id: idString(team), name: team.name })),
       }));
@@ -533,7 +514,7 @@ export async function getAttendanceOverviewOptionsService(
       EmployeeAssignmentHistory.distinct("officeLocation", historyMatch),
       EmployeeAssignmentHistory.distinct("reportingManager", historyMatch),
     ]);
-    const locationMatch: any = { company: ctx.company };
+    const locationMatch: any = { company: ctx.company, deletedAt: null, is_active: true };
     if (!["admin", "hradmin"].includes(ctx.actor.role)) {
       locationMatch._id = { $in: locationIds.filter(Boolean) };
     }
@@ -841,7 +822,7 @@ export async function loadAttendanceEmployeeDay(options: {
 
 export async function getAttendanceEmployeeDayService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = attendanceContext(req);
+    const ctx = await attendanceContext(req);
     const employeeId = validId(req.params.employeeId, "employee id");
     const details = await loadAttendanceEmployeeDay({
       company: ctx.company,

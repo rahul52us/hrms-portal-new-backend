@@ -16,6 +16,7 @@ import Company from "../../schemas/company/Company";
 import { getEmployeeRequestActor, resolveEmployeeRequestCompanyId } from "../leave/leaveAccess.utils";
 import { hasPermission, PermissionKey, PERMISSION_KEYS } from "../permissions/permission.utils";
 import { finalPunchOut, firstPunchIn, idString } from "./attendanceOverview.utils";
+import { attendanceScopeMatch as actorScopeMatch, resolveAttendanceActorScope } from "./attendanceAccess.service";
 import {
   parseAttendancePeriodKey,
   resolveAttendanceCycleRange,
@@ -78,37 +79,15 @@ function validObjectId(value: unknown, label: string) {
   return new mongoose.Types.ObjectId(normalized);
 }
 
-function reportContext(
+async function reportContext(
   req: any,
   permission: PermissionKey = PERMISSION_KEYS.VIEW_ATTENDANCE_REPORTS
 ) {
   const actor = getEmployeeRequestActor(req);
   if (actor.role === "superadmin") throw generateError("Attendance reports require a company account", 403);
   if (!hasPermission(actor, permission)) throw generateError("You do not have permission for this attendance report", 403);
-  return {
-    actor,
-    company: resolveEmployeeRequestCompanyId(actor, undefined, "attendance report"),
-  };
-}
-
-function actorScopeMatch(actor: any, prefix = "") {
-  const field = (name: string) => `${prefix}${name}`;
-  const role = text(actor.role).toLowerCase().replace(/[-\s]/g, "");
-  if (["admin", "hradmin", "headhr"].includes(role)) return {};
-  if (role === "hr") {
-    const clauses: any[] = [];
-    const departments = (actor.hrScope?.departments || []).map(text).filter(Boolean);
-    const teams = (actor.hrScope?.teams || []).map(text).filter(Boolean);
-    const locations = (actor.hrScope?.officeLocations || []).filter(Boolean);
-    if (departments.length) clauses.push({ [field("departmentNameSnapshot")]: { $in: departments.map((value: string) => new RegExp(`^${escapeRegex(value)}$`, "i")) } });
-    if (teams.length) clauses.push({ [field("teamNameSnapshot")]: { $in: teams.map((value: string) => new RegExp(`^${escapeRegex(value)}$`, "i")) } });
-    if (locations.length) clauses.push({ [field("officeLocation")]: { $in: locations } });
-    return clauses.length ? { $or: clauses } : { _id: { $exists: false } };
-  }
-  if (role === "departmenthead") {
-    return { [field("departmentNameSnapshot")]: new RegExp(`^${escapeRegex(actor.department)}$`, "i") };
-  }
-  return { [field("reportingManager")]: actor._id };
+  const company = resolveEmployeeRequestCompanyId(actor, req.query?.companyId || req.body?.companyId, "attendance report");
+  return { actor: await resolveAttendanceActorScope(actor, company), company };
 }
 
 function filterMatch(query: any, prefix = "") {
@@ -358,7 +337,7 @@ async function listMonthlyReport(options: {
 
 export async function getDailyAttendanceReportService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = reportContext(req);
+    const ctx = await reportContext(req);
     const date = parseDate(req.query?.date, "Attendance date");
     const page = parsePage(req.query?.page, 1, 100_000);
     const limit = parsePage(req.query?.limit, 25, 100);
@@ -369,7 +348,7 @@ export async function getDailyAttendanceReportService(req: any, res: Response, n
 
 export async function getMonthlyAttendanceReportService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = reportContext(req);
+    const ctx = await reportContext(req);
     const periodKey = parseAttendancePeriodKey(req.query?.periodKey).periodKey;
     const page = parsePage(req.query?.page, 1, 100_000);
     const limit = parsePage(req.query?.limit, 25, 100);
@@ -380,7 +359,7 @@ export async function getMonthlyAttendanceReportService(req: any, res: Response,
 
 export async function getAttendanceExceptionsReportService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = reportContext(req);
+    const ctx = await reportContext(req);
     const range = parseDateRange(req.query);
     const type = text(req.query?.type || "all");
     if (!(ATTENDANCE_EXCEPTION_REPORT_TYPES as readonly string[]).includes(type)) throw generateError("Invalid attendance exception type", 422);
@@ -393,7 +372,7 @@ export async function getAttendanceExceptionsReportService(req: any, res: Respon
 
 export async function getAttendanceReportsDashboardService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = reportContext(req);
+    const ctx = await reportContext(req);
     const periodKey = parseAttendancePeriodKey(req.query?.periodKey).periodKey;
     const range = parseAttendancePeriodKey(periodKey);
     const search = text(req.query?.search);
@@ -534,7 +513,7 @@ const RECORD_EXPORT_HEADERS = [
 
 export async function exportAttendanceReportService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = reportContext(req, PERMISSION_KEYS.EXPORT_ATTENDANCE_REPORTS);
+    const ctx = await reportContext(req, PERMISSION_KEYS.EXPORT_ATTENDANCE_REPORTS);
     const report = text(req.query?.report);
     const format = text(req.query?.format || "csv") as "csv" | "xlsx";
     if (!["csv", "xlsx"].includes(format)) throw generateError("Report export format must be csv or xlsx", 422);
@@ -617,7 +596,7 @@ export async function updateAttendancePayrollSettingsService(
   next: NextFunction
 ) {
   try {
-    const ctx = reportContext(req, PERMISSION_KEYS.MANAGE_ATTENDANCE_PAYROLL);
+    const ctx = await reportContext(req, PERMISSION_KEYS.MANAGE_ATTENDANCE_PAYROLL);
     const attendanceCutoffDay = Number(req.body?.attendanceCutoffDay);
     if (!Number.isInteger(attendanceCutoffDay) || attendanceCutoffDay < 1 || attendanceCutoffDay > 31) {
       throw generateError("Attendance cutoff day must be between 1 and 31", 422);
@@ -652,7 +631,7 @@ export async function updateAttendancePayrollSettingsService(
 
 export async function getAttendancePayrollService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = reportContext(req, PERMISSION_KEYS.MANAGE_ATTENDANCE_PAYROLL);
+    const ctx = await reportContext(req, PERMISSION_KEYS.MANAGE_ATTENDANCE_PAYROLL);
     const periodKey = parseAttendancePeriodKey(req.params.periodKey).periodKey;
     const page = parsePage(req.query?.page, 1, 100_000);
     const limit = parsePage(req.query?.limit, 25, 100);
@@ -662,7 +641,7 @@ export async function getAttendancePayrollService(req: any, res: Response, next:
 
 export async function lockAttendancePayrollService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = reportContext(req, PERMISSION_KEYS.MANAGE_ATTENDANCE_PAYROLL);
+    const ctx = await reportContext(req, PERMISSION_KEYS.MANAGE_ATTENDANCE_PAYROLL);
     const periodKey = parseAttendancePeriodKey(req.params.periodKey).periodKey;
     const reason = text(req.body?.reason);
     if (reason.length < 3 || reason.length > 1000) throw generateError("Payroll lock reason must contain 3 to 1000 characters", 422);
@@ -724,7 +703,7 @@ export async function lockAttendancePayrollService(req: any, res: Response, next
 
 export async function exportAttendancePayrollService(req: any, res: Response, next: NextFunction) {
   try {
-    const ctx = reportContext(req, PERMISSION_KEYS.MANAGE_ATTENDANCE_PAYROLL);
+    const ctx = await reportContext(req, PERMISSION_KEYS.MANAGE_ATTENDANCE_PAYROLL);
     const periodKey = parseAttendancePeriodKey(req.params.periodKey).periodKey;
     const format = text(req.query?.format || "xlsx") as "csv" | "xlsx";
     if (!["csv", "xlsx"].includes(format)) throw generateError("Payroll export format must be csv or xlsx", 422);

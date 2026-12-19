@@ -3,6 +3,13 @@ import { attendanceCsvCell, buildAttendanceStatementCsv } from "./attendance.ser
 
 assert.equal(attendanceCsvCell("plain"), "plain");
 assert.equal(attendanceCsvCell('Office, "North"'), '"Office, ""North"""');
+for (const value of ['=1+1', '+SUM(A1:A2)', '-1+2', '@SUM(A1)', '  =1+1', '\t+1', '\r\n@SUM(A1)', '\u0000=1', '\uFEFF=1']) {
+  const encoded = attendanceCsvCell(value);
+  assert.ok(encoded.startsWith("'") || encoded.startsWith('"\''), `Formula prefix escaped: ${JSON.stringify(value)}`);
+}
+assert.equal(attendanceCsvCell(480), '480');
+assert.equal(attendanceCsvCell('2026-09-19'), '2026-09-19');
+assert.equal(attendanceCsvCell('Delhi - North'), 'Delhi - North');
 
 const csv = buildAttendanceStatementCsv([
   {
@@ -28,5 +35,7 @@ const csv = buildAttendanceStatementCsv([
 assert.match(csv, /^Date,Day,Status,/);
 assert.match(csv, /2026-09-19,Saturday,present,working_day,office/);
 assert.match(csv, /"Delhi, North",calculated$/);
+const malicious = buildAttendanceStatementCsv([{ attendanceDate: '2026-09-19', officeLocationNameSnapshot: '=HYPERLINK("https://example.invalid","Office")', workedMinutes: 480 }]);
+assert.ok(malicious.includes('"\'=HYPERLINK(""https://example.invalid"",""Office"")"'));
 
 console.log("attendance history tests passed");

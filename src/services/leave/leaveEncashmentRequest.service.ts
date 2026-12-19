@@ -105,7 +105,7 @@ async function loadEmployee(company: mongoose.Types.ObjectId, employeeId: unknow
   const employee = await User.findOne({
     _id: objectId(employeeId, "employee id"),
     company,
-    deletedAt: { $exists: false },
+    deletedAt: null,
     is_enabled: { $ne: false },
   })
     .select("_id name username code role department team officeLocation reportingManager joiningDate date_of_joining")
@@ -236,7 +236,7 @@ async function settlementRecipients(company: mongoose.Types.ObjectId, session: C
   const users = await User.find({
     company,
     role: { $in: ["admin", "hradmin"] },
-    deletedAt: { $exists: false },
+    deletedAt: null,
     is_enabled: { $ne: false },
   })
     .select("_id")

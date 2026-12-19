@@ -37,7 +37,7 @@ export async function calculateEmployeeLeaveRequest(options: {
     User.findOne({
       _id: employeeId,
       company: companyId,
-      deletedAt: { $exists: false },
+      deletedAt: null,
       is_enabled: { $ne: false },
     })
       .select("_id company name username code role joiningDate confirmationDate employmentEndDate reportingManager")

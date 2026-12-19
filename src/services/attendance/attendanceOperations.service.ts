@@ -24,6 +24,7 @@ import type { PermissionKey } from "../permissions/permission.utils";
 import { calculateAttendance } from "./attendanceCalculator.utils";
 import { loadAttendanceEmployeeDay } from "./attendanceOverview.service";
 import { hasOpenPunch } from "./attendanceOverview.utils";
+import { resolveAttendanceActorScope } from "./attendanceAccess.service";
 import { resolveEmployeeDayContext } from "./employeeDayContext.service";
 import { parseAttendanceDate } from "./employeeDayContext.utils";
 import {
@@ -467,16 +468,16 @@ export function operationInput(body: any, forcedOperation?: AttendanceOperation)
   return input;
 }
 
-function requestContext(req: any) {
+async function requestContext(req: any) {
   const actor = getEmployeeRequestActor(req);
   if (actor.role === "superadmin") throw generateError("Attendance operations require a company account", 403);
   const company = resolveEmployeeRequestCompanyId(actor, undefined, "attendance operations");
-  return { actor, company };
+  return { actor: await resolveAttendanceActorScope(actor, company), company };
 }
 
 export async function updateAttendanceEmployeeDayService(req: any, res: Response, next: NextFunction) {
   try {
-    const { actor, company } = requestContext(req);
+    const { actor, company } = await requestContext(req);
     const employeeId = objectId(req.params.employeeId, "employee id");
     const attendanceDate = parseAttendanceDate(text(req.body?.attendanceDate)).dateKey;
     const input = operationInput(req.body, "adjust");
@@ -491,7 +492,7 @@ export async function updateAttendanceEmployeeDayService(req: any, res: Response
 
 export async function reopenAttendanceEmployeeDayService(req: any, res: Response, next: NextFunction) {
   try {
-    const { actor, company } = requestContext(req);
+    const { actor, company } = await requestContext(req);
     const employeeId = objectId(req.params.employeeId, "employee id");
     const attendanceDate = parseAttendanceDate(text(req.body?.attendanceDate)).dateKey;
     const input = operationInput(req.body, "reopen");
@@ -506,7 +507,7 @@ export async function reopenAttendanceEmployeeDayService(req: any, res: Response
 
 export async function bulkAttendanceOperationsService(req: any, res: Response, next: NextFunction) {
   try {
-    const { actor, company } = requestContext(req);
+    const { actor, company } = await requestContext(req);
     const attendanceDate = parseAttendanceDate(text(req.body?.attendanceDate)).dateKey;
     const input = operationInput(req.body);
     const permission = operationPermission(input.operation);
@@ -587,7 +588,8 @@ async function parseImportFile(file: any): Promise<ImportRow[]> {
   }
   const workbook = new ExcelJS.Workbook();
   if (fileName.endsWith(".csv")) {
-    await workbook.csv.read(Readable.from([file.buffer]) as any);
+    // ExcelJS otherwise infers local-midnight Dates, shifting ISO days when converted to UTC.
+    await workbook.csv.read(Readable.from([file.buffer]) as any, { map: (value: string) => value });
   } else {
     await workbook.xlsx.load(file.buffer as any);
   }
@@ -636,8 +638,7 @@ async function validateImportRows(company: mongoose.Types.ObjectId, rows: Import
     catch { /* Reported in the row validation loop. */ }
   }
   const employeeIds = employees.map((employee) => employee._id);
-  const attendanceDates = [...new Set(normalizedDates.values())];
-  const periodKeys = [...new Set(attendanceDates.map((date) => date.slice(0, 7)))];
+  const attendanceDates = [...new Set(normalizedDates.values())].sort();
   const [finalizedRecords, approvedLeaves, lockedPeriods]: any[][] = employeeIds.length && attendanceDates.length
     ? await Promise.all([
         AttendanceRecord.find({
@@ -654,15 +655,15 @@ async function validateImportRows(company: mongoose.Types.ObjectId, rows: Import
         }).select("employee dayBreakdown").lean(),
         AttendancePeriod.find({
           company,
-          periodKey: { $in: periodKeys },
           status: "locked",
-        }).select("periodKey").lean(),
+          startDate: { $lte: attendanceDates[attendanceDates.length - 1] },
+          endDate: { $gte: attendanceDates[0] },
+        }).select("periodKey startDate endDate").lean(),
       ])
     : [[], [], []];
   const finalizedKeys = new Set(
     finalizedRecords.map((record) => `${record.employee}:${record.attendanceDate}`)
   );
-  const lockedPeriodKeys = new Set(lockedPeriods.map((period) => period.periodKey));
   const approvedLeaveKeys = new Set<string>();
   for (const request of approvedLeaves) {
     for (const day of request.dayBreakdown || []) {
@@ -690,7 +691,7 @@ async function validateImportRows(company: mongoose.Types.ObjectId, rows: Import
     if (employee && attendanceDate && approvedLeaveKeys.has(`${employee._id}:${attendanceDate}`)) {
       rowErrors.push("Approved leave applies to this date");
     }
-    if (attendanceDate && lockedPeriodKeys.has(attendanceDate.slice(0, 7))) {
+    if (attendanceDate && lockedPeriods.some(period => attendanceDate >= period.startDate && attendanceDate <= period.endDate)) {
       rowErrors.push("Attendance cycle is locked for this date; reopen the cycle before importing changes");
     }
     const duplicateKey = `${row.employeeCode}:${attendanceDate}`;
@@ -730,7 +731,7 @@ async function importPreview(company: mongoose.Types.ObjectId, file: any) {
 
 export async function previewAttendanceImportService(req: any, res: Response, next: NextFunction) {
   try {
-    const { actor, company } = requestContext(req);
+    const { actor, company } = await requestContext(req);
     assertPermission(actor, PERMISSION_KEYS.IMPORT_ATTENDANCE, "You do not have permission to import attendance");
     const preview = await importPreview(company, req.file);
     const { parsedRows, ...response } = preview;
@@ -742,7 +743,7 @@ export async function previewAttendanceImportService(req: any, res: Response, ne
 
 export async function applyAttendanceImportService(req: any, res: Response, next: NextFunction) {
   try {
-    const { actor, company } = requestContext(req);
+    const { actor, company } = await requestContext(req);
     assertPermission(actor, PERMISSION_KEYS.IMPORT_ATTENDANCE, "You do not have permission to import attendance");
     assertPermission(actor, PERMISSION_KEYS.ADJUST_ATTENDANCE, "You do not have permission to adjust attendance");
     const idempotencyKey = text(req.body?.idempotencyKey);
@@ -832,7 +833,7 @@ export async function applyAttendanceImportService(req: any, res: Response, next
 
 export async function downloadAttendanceImportTemplateService(req: any, res: Response, next: NextFunction) {
   try {
-    const { actor } = requestContext(req);
+    const { actor } = await requestContext(req);
     assertPermission(actor, PERMISSION_KEYS.IMPORT_ATTENDANCE, "You do not have permission to import attendance");
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet("Attendance Import");

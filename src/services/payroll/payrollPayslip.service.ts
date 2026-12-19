@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { NextFunction, Response } from "express";
 import axios from "axios";
 import mongoose from "mongoose";
-import { PDFDocument, PDFFont, PDFPage, StandardFonts, rgb } from "pdf-lib";
+import { PDFDocument, PDFPage, rgb } from "pdf-lib";
+import { createPayslipPdfText, normalizePayslipPdfText, PayslipFontWeight } from "./payslipPdfText";
 import { generateError } from "../../config/Error/functions";
 import Company from "../../schemas/company/Company";
 import PayrollFinalizedResult from "../../schemas/Payroll/PayrollFinalizedResult.schema";
@@ -36,7 +37,7 @@ function pageNumber(value: unknown, fallback: number, maximum: number) {
 
 export function normalizePayslipPeriodFilter(value: unknown) {
   const periodKey = text(value);
-  if (periodKey && !/^\d{4}-(0[1-9]|1[0-2])$/.test(periodKey)) {
+  if (periodKey && (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodKey) || Number(periodKey.slice(0, 4)) === 0)) {
     throw generateError("Payslip month must use YYYY-MM format", 400);
   }
   return periodKey;
@@ -201,37 +202,21 @@ export function buildPayrollPayslipDocuments(options: {
 
 type MoneyLine = { label: string; code?: string; amountMinor: number };
 
-function ascii(value: unknown) {
-  return text(value).replace(/[^\x20-\x7E]/g, "?");
-}
-
 function periodLabel(periodKey: string) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodKey) || Number(periodKey.slice(0, 4)) === 0) return "Invalid payroll month";
   const [year, month] = periodKey.split("-").map(Number);
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, 1);
   return new Intl.DateTimeFormat("en-IN", { month: "long", year: "numeric", timeZone: "UTC" })
-    .format(new Date(Date.UTC(year, month - 1, 1)));
+    .format(date);
 }
 
 function formatMoney(amountMinor: unknown, currency: string, minorUnits: number) {
   const amount = Number(amountMinor || 0) / 10 ** minorUnits;
-  return `${ascii(currency || "INR")} ${new Intl.NumberFormat("en-IN", {
+  return `${text(currency || "INR")} ${new Intl.NumberFormat("en-IN", {
     minimumFractionDigits: minorUnits,
     maximumFractionDigits: minorUnits,
   }).format(amount)}`;
-}
-
-function short(value: unknown, maximum = 64) {
-  const normalized = ascii(value);
-  return normalized.length <= maximum ? normalized : `${normalized.slice(0, Math.max(0, maximum - 3))}...`;
-}
-
-function fitPdfText(value: unknown, font: PDFFont, size: number, maximumWidth: number) {
-  const normalized = ascii(value);
-  if (font.widthOfTextAtSize(normalized, size) <= maximumWidth) return normalized;
-  let fitted = normalized;
-  while (fitted && font.widthOfTextAtSize(`${fitted}...`, size) > maximumWidth) {
-    fitted = fitted.slice(0, -1);
-  }
-  return fitted ? `${fitted}...` : "";
 }
 
 function lineLabel(line: MoneyLine) {
@@ -297,8 +282,14 @@ export async function renderPayrollPayslipPdf(options: {
   const currency = text(result.currency || run.currency || "INR").toUpperCase();
   const minorUnits = Number(result.currencyMinorUnits ?? run.currencyMinorUnits ?? 2);
   const pdf = await PDFDocument.create();
-  const regular = await pdf.embedFont(StandardFonts.Helvetica);
-  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const { logo: _logo, ...companyText } = payslip.companySnapshot || {};
+  const pdfText = await createPayslipPdfText(pdf, [companyText, run.companyNameSnapshot, payslip.employeeSnapshot, result.identity,
+    ...(Array.isArray(result.recurringComponents) ? result.recurringComponents : []).map((item: any) => [item.componentName, item.componentCode]),
+    ...(Array.isArray(result.oneTimeInputs) ? result.oneTimeInputs : []).map((item: any) => [item.componentName, item.componentCode]),
+    ...(Array.isArray(result.statutoryContributions) ? result.statutoryContributions : []).map((item: any) => [item.name, item.code]),
+  ]);
+  const regular: PayslipFontWeight = "Regular", bold: PayslipFontWeight = "Bold";
+  const fitPdfText = pdfText.fit;
   const logoAsset = await loadPayslipLogo(payslip.companySnapshot?.logo, payslip.company);
   let logoImage: any = null;
   if (logoAsset) {
@@ -312,7 +303,7 @@ export async function renderPayrollPayslipPdf(options: {
   }
   const issuedAt = new Date(payslip.issuedAt);
   pdf.setTitle(`Payslip ${payslip.payslipNumber}`);
-  pdf.setAuthor(ascii(payslip.companySnapshot?.name || run.companyNameSnapshot));
+  pdf.setAuthor(normalizePayslipPdfText(payslip.companySnapshot?.name || run.companyNameSnapshot));
   pdf.setSubject(`Payroll payslip for ${periodLabel(payslip.periodKey)}`);
   pdf.setCreator("HRMS Payroll");
   pdf.setProducer("HRMS Payroll");
@@ -330,8 +321,8 @@ export async function renderPayrollPayslipPdf(options: {
   let page: PDFPage = pdf.addPage([width, height]);
   let y = height - margin;
 
-  const drawText = (value: unknown, x: number, currentY: number, size = 9, font: PDFFont = regular, color = navy) => {
-    page.drawText(short(value, 88), { x, y: currentY, size, font, color });
+  const drawText = (value: unknown, x: number, currentY: number, size = 9, font: PayslipFontWeight = regular, color = navy, maximumWidth = width - margin - x) => {
+    pdfText.draw(page, fitPdfText(value, font, size, maximumWidth), x, currentY, size, font, color);
   };
 
   const newPage = (continuation = false) => {
@@ -351,7 +342,7 @@ export async function renderPayrollPayslipPdf(options: {
 
   const detail = (label: string, value: unknown, x: number, valueX: number, currentY: number) => {
     drawText(label.toUpperCase(), x, currentY, 7.5, bold, muted);
-    drawText(value || "-", valueX, currentY, 8.5, regular, navy);
+    drawText(value || "-", valueX, currentY, 8.5, regular, navy, (x < width / 2 ? width / 2 - 8 : width - margin - 8) - valueX);
   };
 
   const drawMoneySection = (title: string, rows: MoneyLine[], totalLabel: string, totalMinor: number) => {
@@ -368,7 +359,7 @@ export async function renderPayrollPayslipPdf(options: {
     } else {
       for (const row of rows) {
         ensureSpace(25);
-        drawText(lineLabel(row), margin + 9, y - 11, 8.5, regular, navy);
+        drawText(lineLabel(row), margin + 9, y - 11, 8.5, regular, navy, width - margin * 2 - 145);
         drawText(formatMoney(row.amountMinor, currency, minorUnits), width - margin - 120, y - 11, 8.5, regular, navy);
         page.drawLine({ start: { x: margin, y: y - 15 }, end: { x: width - margin, y: y - 15 }, thickness: 0.5, color: line });
         y -= 18;
@@ -440,7 +431,7 @@ export async function renderPayrollPayslipPdf(options: {
   drawText(periodLabel(payslip.periodKey), width - margin - 112, height - 72, 9, regular, rgb(0.82, 0.88, 0.97));
   y = height - 145;
 
-  drawText(payslip.employeeSnapshot?.name || result.identity?.name, margin, y, 14, bold, navy);
+  drawText(payslip.employeeSnapshot?.name || result.identity?.name, margin, y, 14, bold, navy, width - margin * 2 - 225);
   drawText(`${payslip.employeeSnapshot?.code || result.identity?.code}${payslip.employeeSnapshot?.designation ? ` | ${payslip.employeeSnapshot.designation}` : ""}`, margin, y - 18, 9, regular, muted);
   drawText(`Payslip no. ${payslip.payslipNumber}`, width - margin - 210, y, 8.5, bold, navy);
   y -= 54;
@@ -513,8 +504,8 @@ export async function renderPayrollPayslipPdf(options: {
   const pages = pdf.getPages();
   pages.forEach((pdfPage, index) => {
     pdfPage.drawLine({ start: { x: margin, y: 38 }, end: { x: width - margin, y: 38 }, thickness: 0.5, color: line });
-    pdfPage.drawText(`Payslip ${payslip.payslipNumber}`, { x: margin, y: 23, size: 7, font: regular, color: muted });
-    pdfPage.drawText(`Page ${index + 1} of ${pages.length}`, { x: width - margin - 58, y: 23, size: 7, font: regular, color: muted });
+    pdfText.draw(pdfPage, fitPdfText(`Payslip ${payslip.payslipNumber}`, regular, 7, width - margin * 2 - 70), margin, 23, 7, regular, muted);
+    pdfText.draw(pdfPage, `Page ${index + 1} of ${pages.length}`, width - margin - 58, 23, 7, regular, muted);
   });
 
   return Buffer.from(await pdf.save({ useObjectStreams: false, addDefaultPage: false }));

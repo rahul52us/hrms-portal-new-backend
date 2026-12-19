@@ -62,7 +62,7 @@ const OfficeLocationSchema = new Schema<OfficeLocationI>(
       index: true,
     },
   },
-  { timestamps: true }
+  { timestamps: true, optimisticConcurrency: true }
 );
 
 OfficeLocationSchema.index(
@@ -72,6 +72,11 @@ OfficeLocationSchema.index(
     partialFilterExpression: { deletedAt: null },
   }
 );
+
+OfficeLocationSchema.index({ company: 1, name: 1 }, {
+  name: "active_office_location_name_unique", unique: true,
+  partialFilterExpression: { deletedAt: null }, collation: { locale: "en", strength: 2 },
+});
 
 const OfficeLocation =
   (mongoose.models.OfficeLocation as mongoose.Model<OfficeLocationI>) ||

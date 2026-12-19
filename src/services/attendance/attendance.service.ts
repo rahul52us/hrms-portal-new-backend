@@ -1006,11 +1006,22 @@ export async function listMyAttendanceService(req: any, res: Response, next: Nex
     const to = parseOptionalDate(req.query?.to, "to date");
     if (from && to && from > to) throw generateError("from date cannot be after to date", 400);
     const match: any = { company: actor.companyId, employee: actor.employeeId };
-    if (from || to) {
+    // Authentication already loaded the live employee; use the same inclusive dates as day-detail eligibility.
+    const employee = req.user || req.bodyData || {};
+    const employmentDate = (value: any) => value ? new Date(value).toISOString().slice(0, 10) : null;
+    const employment = {
+      startDate: employmentDate(employee.joiningDate || employee.createdAt),
+      endDate: employmentDate(employee.employmentEndDate || employee.deletedAt),
+    };
+    const effectiveFrom = [from, employment.startDate].filter(Boolean).sort().pop();
+    const effectiveTo = [to, employment.endDate].filter(Boolean).sort()[0];
+    if (effectiveFrom || effectiveTo) {
       match.attendanceDate = {};
-      if (from) match.attendanceDate.$gte = from;
-      if (to) match.attendanceDate.$lte = to;
+      if (effectiveFrom) match.attendanceDate.$gte = effectiveFrom;
+      if (effectiveTo) match.attendanceDate.$lte = effectiveTo;
     }
+    // Status narrows the table, never the selected-period metrics.
+    const summaryMatch = { ...match };
     const status = text(req.query?.status || "all").toLowerCase();
     if (status !== "all") {
       if (!(ATTENDANCE_RECORD_STATUSES as readonly string[]).includes(status)) {
@@ -1022,7 +1033,7 @@ export async function listMyAttendanceService(req: any, res: Response, next: Nex
       AttendanceRecord.find(match).sort({ attendanceDate: -1 }).skip(skip).limit(limit).lean(),
       AttendanceRecord.countDocuments(match),
       AttendanceRecord.aggregate([
-        { $match: match },
+        { $match: summaryMatch },
         {
           $group: {
             _id: null,
@@ -1036,6 +1047,7 @@ export async function listMyAttendanceService(req: any, res: Response, next: Nex
             weeklyOffDays: { $sum: { $cond: [{ $eq: ["$status", "weekly_off"] }, 1, 0] } },
             workedMinutes: { $sum: "$workedMinutes" },
             lateDays: { $sum: { $cond: ["$isLate", 1, 0] } },
+            exceptionDays: { $sum: { $cond: [{ $or: [{ $eq: ["$isLate", true] }, { $in: ["$status", ["incomplete", "absent"]] }] }, 1, 0] } },
           },
         },
       ]),
@@ -1071,12 +1083,14 @@ export async function listMyAttendanceService(req: any, res: Response, next: Nex
       weeklyOffDays: 0,
       workedMinutes: 0,
       lateDays: 0,
+      exceptionDays: 0,
     };
     delete summary._id;
     return res.status(200).json({
       success: true,
       data,
       summary,
+      employment,
       pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
     });
   } catch (error) {
@@ -1102,7 +1116,9 @@ function monthlyRange(value: unknown) {
 }
 
 export function attendanceCsvCell(value: unknown) {
-  const normalized = String(value ?? "");
+  const raw = String(value ?? "");
+  // Neutralize spreadsheet formulas before CSV quoting, including concealed leading prefixes.
+  const normalized = /^[\s\u0000-\u001f\u007f-\u009f]*[=+\-@]/u.test(raw) ? `'${raw}` : raw;
   return /[",\r\n]/.test(normalized) ? `"${normalized.replace(/"/g, '""')}"` : normalized;
 }
 

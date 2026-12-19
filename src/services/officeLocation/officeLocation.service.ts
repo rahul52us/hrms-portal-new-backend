@@ -1,422 +1,119 @@
 import mongoose from "mongoose";
 import { NextFunction, Response } from "express";
 import { generateError } from "../../config/Error/functions";
-import {
-  create_office_location_repo,
-  delete_office_location_repo,
-  get_office_locations_repo,
-  update_office_location_repo,
-} from "../../repository/officeLocation/officeLocation.repository";
+import { create_office_location_repo, get_office_locations_repo } from "../../repository/officeLocation/officeLocation.repository";
 import OfficeLocation from "../../schemas/OfficeLocation/OfficeLocation.schema";
-import User from "../../schemas/User/User";
+import Assignment from "../../schemas/WorkforcePolicy/WorkforcePolicyAssignment.schema";
 import { ensureCompanyManagementAccess } from "../company/utils/activityGuards";
 import { ensurePermission, PERMISSION_KEYS } from "../permissions/permission.utils";
+import { normalizeLeaveRole } from "../leave/leaveAccess.utils";
+import { ensureLocationUnused, liveLocationPolicies, locationImpact } from "./officeLocationImpact.service";
+import { locationMutationError, normalizeLocationPayload, validateLocationCoordinates } from "./officeLocation.utils";
 
-function escapeRegex(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const actor = (req: any) => req.bodyData || req.user;
+const role = (req: any) => normalizeLeaveRole(actor(req)?.role);
+const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function companyId(req: any) {
+  const own = String(actor(req)?.company || "").trim();
+  const requested = String(req.body?.companyId || req.body?.company || req.query?.companyId || "").trim();
+  if (role(req) !== "superadmin" && requested && requested !== own) throw generateError("You can only access locations from your company", 403);
+  const value = role(req) === "superadmin" ? requested : own;
+  if (!mongoose.Types.ObjectId.isValid(value)) throw generateError("A valid companyId is required", 400);
+  return value;
 }
 
-const getRequesterRole = (req: any) =>
-  String(
-    req.bodyData?.role ||
-      req.user?.role ||
-      ""
-  )
-    .trim()
-    .toLowerCase()
-    .replace(/^department[-\s]?head$/i, "departmenthead")
-    .replace(/^head[-\s]?hr$/i, "hradmin")
-    .replace(/^hr[-\s]?admin$/i, "hradmin")
-    .replace(/^hr[-\s]?executive$/i, "hr");
-
-const getActor = (req: any) => req.bodyData || req.user;
-
-const normalizeObjectIdList = (value: any) => {
-  const source = Array.isArray(value)
-    ? value
-    : value
-      ? [value]
-      : [];
-  const seen = new Set<string>();
-  const output: string[] = [];
-
-  source.forEach((item: any) => {
-    const normalized = String(item?._id || item || "").trim();
-    if (!normalized || seen.has(normalized) || !mongoose.Types.ObjectId.isValid(normalized)) {
-      return;
-    }
-
-    seen.add(normalized);
-    output.push(normalized);
-  });
-
-  return output;
-};
-
-const getActorHrScopeLocations = (req: any) => {
-  const scope = (getActor(req) || {})?.hrScope || {};
-  return normalizeObjectIdList(scope.officeLocations || scope.officeLocationIds || scope.locations || scope.locationIds);
-};
-
-const getScopedCompanyId = (req: any) => {
-  const role = getRequesterRole(req);
-  if (role === "superadmin") {
-    return String(
-      req.body?.companyId || req.body?.company || req.query?.companyId || ""
-    ).trim();
-  }
-
-  return String(req.bodyData?.company || req.user?.company || "").trim();
-};
-
-const ensureLocationViewAllowed = (req: any) => {
-  const role = getRequesterRole(req);
-  if (!["superadmin", "admin", "departmenthead", "hradmin", "hr"].includes(role)) {
-    throw generateError("Only superadmin, admin, department head, or HR can view locations", 403);
-  }
-
-  ensurePermission(getActor(req), PERMISSION_KEYS.VIEW_LOCATIONS, "You do not have permission to view locations");
-};
-
-const ensureLocationMutationAllowed = (req: any) => {
-  const role = getRequesterRole(req);
-  if (!["superadmin", "admin"].includes(role)) {
-    throw generateError("Only superadmin or admin can manage locations", 403);
-  }
-
-  ensurePermission(getActor(req), PERMISSION_KEYS.MANAGE_LOCATIONS, "You do not have permission to manage locations");
-};
-
-function optionalCoordinate(body: any, key: "latitude" | "longitude") {
-  if (!Object.prototype.hasOwnProperty.call(body || {}, key)) return undefined;
-  const value = body?.[key];
-  if (value === undefined || value === null || value === "") return null;
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) {
-    throw generateError(`${key === "latitude" ? "Latitude" : "Longitude"} must be a number`, 422);
-  }
-  return parsed;
+function requireAccess(req: any, manage = false) {
+  const roles = manage ? ["superadmin", "admin", "hradmin"] : ["superadmin", "admin", "hradmin", "hr", "departmenthead"];
+  if (!roles.includes(role(req))) throw generateError(manage ? "Only company Admins and HR Admins can manage locations" : "You cannot view office locations", 403);
+  ensurePermission(actor(req), manage ? PERMISSION_KEYS.MANAGE_LOCATIONS : PERMISSION_KEYS.VIEW_LOCATIONS, manage ? "You do not have permission to manage locations" : "You do not have permission to view locations");
 }
 
-function validateCoordinates(latitude: number | null | undefined, longitude: number | null | undefined) {
-  const hasLatitude = latitude !== null && latitude !== undefined;
-  const hasLongitude = longitude !== null && longitude !== undefined;
-  if (hasLatitude !== hasLongitude) {
-    throw generateError("Latitude and longitude must be provided together", 422);
-  }
-  if (hasLatitude && (Number(latitude) < -90 || Number(latitude) > 90)) {
-    throw generateError("Latitude must be between -90 and 90", 422);
-  }
-  if (hasLongitude && (Number(longitude) < -180 || Number(longitude) > 180)) {
-    throw generateError("Longitude must be between -180 and 180", 422);
-  }
+async function managedLocation(req: any) {
+  requireAccess(req, true);
+  if (!mongoose.Types.ObjectId.isValid(String(req.params.id || ""))) throw generateError("Invalid location id", 400);
+  const location = await OfficeLocation.findOne({ _id: req.params.id, deletedAt: null });
+  if (!location) throw generateError("Location not found", 404);
+  await ensureCompanyManagementAccess({ actor: actor(req), requestedCompanyId: String(location.company), actionLabel: "manage locations for this company", allowSuperadminWithoutCompany: false });
+  return location;
 }
 
-const normalizeLocationPayload = (body: any) => {
-  const latitude = optionalCoordinate(body, "latitude");
-  const longitude = optionalCoordinate(body, "longitude");
-  return {
-    name: String(body?.name || "").trim(),
-    code: String(body?.code || "").trim().toUpperCase(),
-    address: String(body?.address || "").trim(),
-    city: String(body?.city || "").trim(),
-    state: String(body?.state || "").trim(),
-    country: String(body?.country || "").trim(),
-    pinCode: String(body?.pinCode || body?.postalCode || "").trim(),
-    ...(latitude !== undefined ? { latitude } : {}),
-    ...(longitude !== undefined ? { longitude } : {}),
-    ...(typeof body?.is_active === "boolean" ? { is_active: body.is_active } : {}),
-  };
-};
+async function ensureUnique(company: any, name: string, code: string, excludeId?: any, session?: mongoose.ClientSession) {
+  const duplicate = await OfficeLocation.findOne({ company, deletedAt: null, ...(excludeId ? { _id: { $ne: excludeId } } : {}), $or: [
+    { name: new RegExp(`^${escapeRegex(name)}$`, "i") }, { code: new RegExp(`^${escapeRegex(code)}$`, "i") },
+  ] }).session(session || null).lean();
+  if (duplicate) throw generateError("A location with this name or code already exists for this company", 409);
+}
 
-const ensureNoDuplicateLocation = async ({
-  company,
-  name,
-  code,
-  excludeId,
-}: {
-  company: string;
-  name: string;
-  code: string;
-  excludeId?: string;
-}) => {
-  const duplicateQuery: any = {
-    company: new mongoose.Types.ObjectId(company),
-    deletedAt: null,
-    $or: [
-      { code: { $regex: new RegExp(`^${escapeRegex(code)}$`, "i") } },
-      { name: { $regex: new RegExp(`^${escapeRegex(name)}$`, "i") } },
-    ],
-  };
+// Increment the shared location fence inside the same transaction as dependency checks and label updates.
+async function saveLocation(location: any, values: any, session: mongoose.ClientSession) {
+  const updated = await OfficeLocation.findOneAndUpdate({ _id: location._id, company: location.company, deletedAt: null, __v: location.__v ?? { $in: [null, 0] } },
+    { $set: values, $inc: { __v: 1, assetImportFence: 1 } }, { new: true, runValidators: true, session });
+  if (!updated) throw generateError("This location changed in another request. Reload before trying again.", 409);
+  return updated;
+}
 
-  if (excludeId) {
-    duplicateQuery._id = { $ne: new mongoose.Types.ObjectId(excludeId) };
-  }
-
-  const duplicate = await OfficeLocation.findOne(duplicateQuery).lean();
-  if (duplicate) {
-    throw generateError("A location with this name or code already exists for this company", 400);
-  }
-};
-
-export const createOfficeLocationService = async (
-  req: any,
-  res: Response,
-  next: NextFunction
-) => {
+export async function createOfficeLocationService(req: any, res: Response, next: NextFunction) {
   try {
-    ensureLocationMutationAllowed(req);
-    const company = getScopedCompanyId(req);
-    const payload = normalizeLocationPayload(req.body);
+    requireAccess(req, true);
+    const company = companyId(req), payload = normalizeLocationPayload(req.body, true);
+    validateLocationCoordinates(payload.latitude, payload.longitude);
+    await ensureCompanyManagementAccess({ actor: actor(req), requestedCompanyId: company, actionLabel: "manage locations for this company", allowSuperadminWithoutCompany: false });
+    await ensureUnique(company, payload.name, payload.code);
+    const location = await create_office_location_repo({ ...payload, company });
+    return res.status(201).send({ status: "success", data: location, message: "Location created successfully" });
+  } catch (error) { next(locationMutationError(error)); }
+}
 
-    if (!company) {
-      throw generateError("companyId is required", 422);
-    }
-
-    if (!mongoose.Types.ObjectId.isValid(company)) {
-      throw generateError("Invalid companyId", 400);
-    }
-
-    if (!payload.name || !payload.code || !payload.city) {
-      throw generateError("Location name, code, and city are required", 400);
-    }
-    validateCoordinates(payload.latitude, payload.longitude);
-
-    await ensureCompanyManagementAccess({
-      actor: getActor(req),
-      requestedCompanyId: company,
-      actionLabel: "manage locations for this company",
-      allowSuperadminWithoutCompany: false,
-    });
-
-    await ensureNoDuplicateLocation({
-      company,
-      name: payload.name,
-      code: payload.code,
-    });
-
-    const location = await create_office_location_repo({
-      ...payload,
-      company,
-    });
-
-    return res.status(201).send({
-      status: "success",
-      data: location,
-      message: "Location created successfully",
-    });
-  } catch (err) {
-    next(err);
-  }
-};
-
-export const updateOfficeLocationService = async (
-  req: any,
-  res: Response,
-  next: NextFunction
-) => {
+export async function updateOfficeLocationService(req: any, res: Response, next: NextFunction) {
   try {
-    ensureLocationMutationAllowed(req);
-    const { id } = req.params;
-
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      throw generateError("Invalid location id", 400);
-    }
-
-    const existingLocation = await OfficeLocation.findOne({
-      _id: id,
-      deletedAt: null,
+    const location = await managedLocation(req), payload = normalizeLocationPayload(req.body);
+    if (!Object.keys(payload).length) throw generateError("Provide at least one editable location field", 422);
+    const nextName = payload.name ?? location.name, nextCode = payload.code ?? location.code;
+    validateLocationCoordinates(payload.latitude === undefined ? location.latitude : payload.latitude, payload.longitude === undefined ? location.longitude : payload.longitude);
+    let updated: any;
+    await mongoose.connection.transaction(async session => {
+      await ensureUnique(location.company, nextName, nextCode, location._id, session);
+      if (payload.is_active === false && location.is_active !== false) await ensureLocationUnused(location, session);
+      updated = await saveLocation(location, payload, session);
+      if (nextName !== location.name || nextCode !== location.code) await Assignment.updateMany(liveLocationPolicies(location), { $set: { scopeNameSnapshot: `${nextName}${nextCode ? ` (${nextCode})` : ""}` } }, { session });
     });
+    return res.status(200).send({ status: "success", data: updated, message: "Location updated successfully" });
+  } catch (error) { next(locationMutationError(error)); }
+}
 
-    if (!existingLocation) {
-      throw generateError("Location not found", 404);
-    }
+export async function getOfficeLocationImpactService(req: any, res: Response, next: NextFunction) {
+  try { return res.status(200).send({ status: "success", data: await locationImpact(await managedLocation(req)) }); }
+  catch (error) { next(error); }
+}
 
-    await ensureCompanyManagementAccess({
-      actor: getActor(req),
-      requestedCompanyId: String(existingLocation.company || ""),
-      actionLabel: "manage locations for this company",
-      allowSuperadminWithoutCompany: false,
-    });
-
-    const payload = normalizeLocationPayload(req.body);
-    const nextName = payload.name || existingLocation.name;
-    const nextCode = payload.code || existingLocation.code;
-    const nextLatitude = payload.latitude === undefined ? existingLocation.latitude : payload.latitude;
-    const nextLongitude = payload.longitude === undefined ? existingLocation.longitude : payload.longitude;
-
-    if (!nextName || !nextCode || !payload.city && !existingLocation.city) {
-      throw generateError("Location name, code, and city are required", 400);
-    }
-    validateCoordinates(nextLatitude, nextLongitude);
-
-    await ensureNoDuplicateLocation({
-      company: String(existingLocation.company || ""),
-      name: nextName,
-      code: nextCode,
-      excludeId: id,
-    });
-
-    const updatePayload = Object.entries(payload).reduce<Record<string, any>>(
-      (acc, [key, value]) => {
-        if (value !== "") {
-          acc[key] = value;
-        }
-        return acc;
-      },
-      {}
-    );
-
-    const updated = await update_office_location_repo(id, updatePayload);
-
-    return res.status(200).send({
-      status: "success",
-      data: updated,
-      message: "Location updated successfully",
-    });
-  } catch (err) {
-    next(err);
-  }
-};
-
-export const deleteOfficeLocationService = async (
-  req: any,
-  res: Response,
-  next: NextFunction
-) => {
+export async function deleteOfficeLocationService(req: any, res: Response, next: NextFunction) {
   try {
-    ensureLocationMutationAllowed(req);
-    const { id } = req.params;
-
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      throw generateError("Invalid location id", 400);
-    }
-
-    const existingLocation = await OfficeLocation.findOne({
-      _id: id,
-      deletedAt: null,
+    const location = await managedLocation(req);
+    await mongoose.connection.transaction(async session => {
+      await ensureLocationUnused(location, session);
+      await saveLocation(location, { deletedAt: new Date(), is_active: false }, session);
     });
+    return res.status(200).send({ status: "success", message: "Location deleted successfully" });
+  } catch (error) { next(locationMutationError(error)); }
+}
 
-    if (!existingLocation) {
-      throw generateError("Location not found", 404);
-    }
-
-    await ensureCompanyManagementAccess({
-      actor: getActor(req),
-      requestedCompanyId: String(existingLocation.company || ""),
-      actionLabel: "manage locations for this company",
-      allowSuperadminWithoutCompany: false,
-    });
-
-    const assignedUsers = await User.countDocuments({
-      officeLocation: existingLocation._id,
-      deletedAt: { $exists: false },
-    });
-
-    if (assignedUsers > 0) {
-      throw generateError("This location is assigned to employees. Deactivate it instead of deleting it.", 400);
-    }
-
-    await delete_office_location_repo(id);
-
-    return res.status(200).send({
-      status: "success",
-      message: "Location deleted successfully",
-    });
-  } catch (err) {
-    next(err);
-  }
-};
-
-export const getOfficeLocationsService = async (
-  req: any,
-  res: Response,
-  next: NextFunction
-) => {
+export async function getOfficeLocationsService(req: any, res: Response, next: NextFunction) {
   try {
-    ensureLocationViewAllowed(req);
-    const company = getScopedCompanyId(req);
-    const page = Number(req.query.page) || 1;
-    const limit = Number(req.query.limit) || 10;
+    requireAccess(req);
+    const company = companyId(req), page = req.query.page === undefined ? 1 : Number(req.query.page), limit = req.query.limit === undefined ? 10 : Number(req.query.limit);
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw generateError("Location page must be positive and limit must be 1-100", 400);
     const search = String(req.query.search || "").trim();
-
-    if (!company) {
-      return res.status(200).send({
-        status: "success",
-        data: [],
-        pagination: {
-          total: 0,
-          page,
-          limit,
-          totalPages: 0,
-        },
-      });
+    if (search.length > 100) throw generateError("Location search is too long", 400);
+    if (req.query.activeOnly !== undefined && !["true", "false"].includes(String(req.query.activeOnly))) throw generateError("activeOnly must be true or false", 400);
+    await ensureCompanyManagementAccess({ actor: actor(req), requestedCompanyId: company, actionLabel: "view locations for this company", allowSuperadminWithoutCompany: false });
+    let locationIds: string[] | undefined;
+    if (role(req) === "hr") {
+      const scope = actor(req)?.hrScope || {}, input = scope.officeLocations || scope.officeLocationIds || scope.locations || scope.locationIds || [];
+      locationIds = (Array.isArray(input) ? input : [input]).map((item: any) => String(item?._id || item || "")).filter((id: string) => mongoose.Types.ObjectId.isValid(id));
+      if (!locationIds.length) return res.status(200).send({ status: "success", data: [], pagination: { total: 0, page, limit, totalPages: 0 }, scopeNotice: "Your HR office-location coverage is not configured. Ask an HR Admin to assign the offices you manage. No company-wide location access is granted." });
     }
-
-    if (!mongoose.Types.ObjectId.isValid(company)) {
-      throw generateError("Invalid companyId", 400);
-    }
-
-    await ensureCompanyManagementAccess({
-      actor: getActor(req),
-      requestedCompanyId: company,
-      actionLabel: "view locations for this company",
-      allowSuperadminWithoutCompany: false,
-    });
-
-    if (getRequesterRole(req) === "hr") {
-      const scopedLocationIds = getActorHrScopeLocations(req);
-
-      if (scopedLocationIds.length > 0) {
-        const locationIds = scopedLocationIds.map((locationId) => new mongoose.Types.ObjectId(locationId));
-        const match: any = {
-          company: new mongoose.Types.ObjectId(company),
-          deletedAt: null,
-          _id: { $in: locationIds },
-        };
-
-        if (search) {
-          const searchRegex = new RegExp(escapeRegex(search), "i");
-          match.$or = [
-            { name: searchRegex },
-            { code: searchRegex },
-            { address: searchRegex },
-            { city: searchRegex },
-            { state: searchRegex },
-            { country: searchRegex },
-            { pinCode: searchRegex },
-          ];
-        }
-
-        const skip = (page - 1) * limit;
-        const [locations, total] = await Promise.all([
-          OfficeLocation.find(match)
-            .skip(skip)
-            .limit(limit)
-            .sort({ createdAt: -1 }),
-          OfficeLocation.countDocuments(match),
-        ]);
-
-        return res.status(200).send({
-          status: "success",
-          data: locations,
-          pagination: {
-            total,
-            page,
-            limit,
-            totalPages: Math.ceil(total / limit),
-          },
-        });
-      }
-    }
-
-    const data = await get_office_locations_repo(company, page, limit, search);
-
-    return res.status(200).send({
-      status: "success",
-      ...data,
-    });
-  } catch (err) {
-    next(err);
-  }
-};
+    const data = await get_office_locations_repo(company, page, limit, search, { activeOnly: req.query.activeOnly === "true", locationIds });
+    return res.status(200).send({ status: "success", ...data });
+  } catch (error) { next(error); }
+}
