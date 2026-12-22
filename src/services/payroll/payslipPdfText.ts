@@ -2,7 +2,8 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import * as fontkit from "fontkit";
+import { pathToFileURL } from "node:url";
+import type * as FontkitTypes from "fontkit";
 import {
   beginText, Color, endText, PDFDocument, PDFFont, PDFHexString, PDFName,
   PDFOperator, PDFOperatorNames, PDFPage, popGraphicsState, pushGraphicsState, setFillingColor,
@@ -10,6 +11,7 @@ import {
 } from "pdf-lib";
 
 export type PayslipFontWeight = "Regular" | "Bold";
+type FontkitModule = typeof FontkitTypes;
 const scriptFamilies: Array<[number, number, string]> = [
   [0x0900, 0x097f, "NotoSansDevanagari"],
   [0x0980, 0x09ff, "NotoSansBengali"], [0x0a00, 0x0a7f, "NotoSansGurmukhi"],
@@ -18,31 +20,54 @@ const scriptFamilies: Array<[number, number, string]> = [
   [0x0c80, 0x0cff, "NotoSansKannada"], [0x0d00, 0x0d7f, "NotoSansMalayalam"],
   [0xa8e0, 0xa8ff, "NotoSansDevanagari"],
 ];
-const faceCache = new Map<string, Promise<{ bytes: Buffer; face: fontkit.Font }>>();
+const runtimeImport = new Function("specifier", "return import(specifier)") as (
+  specifier: string
+) => Promise<any>;
+let fontkitModulePromise: Promise<FontkitModule> | null = null;
+const faceCache = new Map<string, Promise<{ bytes: Buffer; face: FontkitTypes.Font }>>();
 const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
 const clusters = (value: string) => Array.from(segmenter.segment(value), item => item.segment);
 export const normalizePayslipPdfText = (value: unknown) => String(value ?? "").normalize("NFC").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
 
-function createFace(bytes: Uint8Array) {
+function getFontkit(): Promise<FontkitModule> {
+  if (!fontkitModulePromise) {
+    fontkitModulePromise = (async () => {
+      // Static require.resolve keeps fontkit in serverless traces while dynamic ESM import avoids CJS ERR_REQUIRE_ESM on Vercel.
+      const resolved = require.resolve("fontkit");
+      const loaded = await runtimeImport(pathToFileURL(resolved).href);
+      return (typeof loaded?.create === "function" ? loaded : loaded?.default || loaded) as FontkitModule;
+    })();
+    fontkitModulePromise.catch(() => {
+      fontkitModulePromise = null;
+    });
+  }
+  return fontkitModulePromise;
+}
+
+function createFace(fontkit: FontkitModule, bytes: Uint8Array) {
   const face = fontkit.create(Buffer.from(bytes));
   if (!("layout" in face)) throw new Error("Payslip fonts must be individual TrueType faces");
   return face;
 }
 
 // pdf-lib expects streaming subsets; upstream Fontkit encodes them synchronously.
-const pdfFontkit = { create(bytes: Uint8Array) {
-  const face = createFace(bytes), createSubset = face.createSubset.bind(face);
-  face.createSubset = () => {
-    const subset = createSubset();
-    return Object.assign(subset, { encodeStream: () => Readable.from([subset.encode()]) });
-  };
-  return face;
-} } as unknown as Parameters<PDFDocument["registerFontkit"]>[0];
+function createPdfFontkit(fontkit: FontkitModule) {
+  return {
+    create(bytes: Uint8Array) {
+      const face = createFace(fontkit, bytes), createSubset = face.createSubset.bind(face);
+      face.createSubset = () => {
+        const subset = createSubset();
+        return Object.assign(subset, { encodeStream: () => Readable.from([subset.encode()]) });
+      };
+      return face;
+    },
+  } as unknown as Parameters<PDFDocument["registerFontkit"]>[0];
+}
 
-function loadFace(name: string) {
+function loadFace(fontkit: FontkitModule, name: string) {
   let cached = faceCache.get(name);
   if (!cached) {
-    cached = readFile(join(process.cwd(), "assets", "fonts", `${name}.ttf`)).then(bytes => ({ bytes, face: createFace(bytes) }));
+    cached = readFile(join(process.cwd(), "assets", "fonts", `${name}.ttf`)).then(bytes => ({ bytes, face: createFace(fontkit, bytes) }));
     faceCache.set(name, cached);
     cached.catch(() => faceCache.delete(name));
   }
@@ -51,18 +76,19 @@ function loadFace(name: string) {
 
 /** Embed only scripts present in this document; source font bytes are cached, PDF subsets are not shared. */
 export async function createPayslipPdfText(pdf: PDFDocument, values: unknown) {
-  pdf.registerFontkit(pdfFontkit);
+  const fontkit = await getFontkit();
+  pdf.registerFontkit(createPdfFontkit(fontkit));
   const families = new Set(["NotoSans"]);
   for (const character of JSON.stringify(values)) {
     const code = character.codePointAt(0)!;
     const family = scriptFamilies.find(([from, to]) => code >= from && code <= to)?.[2];
     if (family) families.add(family);
   }
-  type Face = { face: fontkit.Font; pdfFont: PDFFont };
+  type Face = { face: FontkitTypes.Font; pdfFont: PDFFont };
   const fonts: Record<PayslipFontWeight, Face[]> = { Regular: [], Bold: [] };
   for (const weight of ["Regular", "Bold"] as const) {
     for (const family of families) {
-      const { bytes, face } = await loadFace(`${family}-${weight}`);
+      const { bytes, face } = await loadFace(fontkit, `${family}-${weight}`);
       fonts[weight].push({ face, pdfFont: await pdf.embedFont(bytes, { subset: true }) });
     }
   }
