@@ -1,5 +1,6 @@
 import { NextFunction, Response } from "express";
 import mongoose from "mongoose";
+import { publishedRoster } from "../roster/publishedRoster";
 import { generateError } from "../../config/Error/functions";
 import AttendanceRecord from "../../schemas/Attendance/AttendanceRecord.schema";
 import AttendanceRecordRevision from "../../schemas/Attendance/AttendanceRecordRevision.schema";
@@ -229,7 +230,7 @@ export async function getAttendanceOverviewService(req: any, res: Response, next
       if (!employees.length) break;
 
       const employeeIds = employees.map((employee) => employee._id);
-      const [histories, historyEmployeeIds, records, leaveRequests, remoteWorkRequests] =
+      const [histories, historyEmployeeIds, records, leaveRequests, remoteWorkRequests, roster] =
         await Promise.all([
           EmployeeAssignmentHistory.find({
             company: ctx.company,
@@ -266,6 +267,7 @@ export async function getAttendanceOverviewService(req: any, res: Response, next
           })
             .select("_id employee status fromDate toDate dates reason")
             .lean(),
+          publishedRoster(ctx.company, employeeIds, ctx.attendanceDate, ctx.attendanceDate),
         ]);
 
       const historyByEmployee = new Map<string, any>();
@@ -326,8 +328,9 @@ export async function getAttendanceOverviewService(req: any, res: Response, next
         else if (!history && organization) diagnostics.currentAssignmentFallbackEmployees += 1;
         else if (!organization) diagnostics.missingHistoryEmployees += 1;
 
-        const baseClassification = organization
-          ? data.classify(employee, organization, ctx.attendanceDate)
+        const override = roster(employee._id, ctx.attendanceDate);
+        const baseClassification = organization || override
+          ? data.classify(employee, organization, ctx.attendanceDate, override)
           : {
               dayType: "unconfigured",
               requiresAttendance: null,

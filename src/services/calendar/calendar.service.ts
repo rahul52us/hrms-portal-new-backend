@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { applyRoster, publishedRoster, PublishedShift } from "../roster/publishedRoster";
 import { NextFunction, Response } from "express";
 import { generateError } from "../../config/Error/functions";
 import User from "../../schemas/User/User";
@@ -93,13 +94,14 @@ export async function calendarData(
   }
   const classificationCache = new Map<string, any>();
   const resolutionCache = new Map<string, any>();
-  const classify = (employee: any, organization: any, date: string) => {
+  const classify = (employee: any, organization: any, date: string, override?: PublishedShift) => {
     const overrideTypes = options.includeAttendancePolicy
       ? ["attendance_policy", "work_schedule", "holiday_calendar"]
       : ["work_schedule", "holiday_calendar"];
     const hasEmployeeOverride = overrideTypes.some((type) => assignmentIndex.has(`${type}:employee:${calendarId(employee)}`));
     const resolutionKey = `${date}:${calendarId(organization?.department)}:${calendarId(organization?.teamId)}:${calendarId(organization?.officeLocation)}:${hasEmployeeOverride ? calendarId(employee) : ""}`;
-    if (resolutionCache.has(resolutionKey)) return resolutionCache.get(resolutionKey);
+    // A roster override belongs to just one employee, not their entire team.
+    if (!override && resolutionCache.has(resolutionKey)) return resolutionCache.get(resolutionKey);
     const scopes = [["company", ""], ["employee", calendarId(employee)], ["department", calendarId(organization?.department)], ["team", calendarId(organization?.teamId)], ["location", calendarId(organization?.officeLocation)]];
     const resolve = (type: string) => {
       const candidates = scopes.flatMap(([scope, id]) => scope !== "company" && !id ? [] : assignmentIndex.get(`${type}:${scope}:${id}`) || []);
@@ -107,9 +109,9 @@ export async function calendarData(
       return selectCalendarPolicy(candidates, versions, date);
     };
     const attendancePolicy = options.includeAttendancePolicy ? resolve("attendance_policy") : null;
-    const schedule = resolve("work_schedule");
+    const schedule = applyRoster(resolve("work_schedule"), override);
     const holiday = resolve("holiday_calendar");
-    const key = `${date}:${calendarId(attendancePolicy?.version)}:${calendarId(schedule?.version)}:${calendarId(holiday?.version)}`;
+    const key = `${date}:${calendarId(attendancePolicy?.version)}:${calendarId(schedule?.version)}:${calendarId(holiday?.version)}:${override?.kind || "base"}`;
     if (!classificationCache.has(key)) {
       classificationCache.set(key, {
         ...calendarDayClassification(date, schedule, holiday),
@@ -120,7 +122,7 @@ export async function calendarData(
       });
     }
     const result = classificationCache.get(key);
-    resolutionCache.set(resolutionKey, result);
+    if (!override) resolutionCache.set(resolutionKey, result);
     return result;
   };
   return { departments, classify, from, to };
@@ -155,6 +157,9 @@ async function visitCalendarRows(ctx: Awaited<ReturnType<typeof context>>, visit
     const employees: any[] = await User.find(match).select(EMPLOYEE_FIELDS).sort({ _id: 1 }).limit(250).lean();
     if (!employees.length) break;
     const ids = employees.map((item) => item._id);
+    const roster = employeeSearch ? null : await publishedRoster(
+      ctx.company, ids, ctx.dates[0], ctx.dates[ctx.dates.length - 1]
+    );
     const histories: any[] = await EmployeeAssignmentHistory.find({ company: ctx.company, employee: { $in: ids }, effectiveFrom: { $lte: data.to }, $or: [{ effectiveTo: null }, { effectiveTo: { $gt: data.from } }] }).sort({ effectiveFrom: -1 }).lean();
     const hasHistory = new Set((await EmployeeAssignmentHistory.distinct("employee", { company: ctx.company, employee: { $in: ids } })).map(calendarId));
     const fallbackLocationIds = employeeSearch ? [] : [...new Set(employees.filter((item) => !hasHistory.has(calendarId(item)) && !item.deletedAt).map((item) => calendarId(item.officeLocation)).filter(Boolean))];
@@ -186,7 +191,10 @@ async function visitCalendarRows(ctx: Awaited<ReturnType<typeof context>>, visit
         if (employeeSearch) { if (visit({ employee: { id: calendarId(employee), name: employee.name || "Employee", code: employee.code || "" } })) return diagnostics; break; }
         if (!history && organization) usedFallback = true;
         if (!organization) missingHistory = true;
-        const classification = organization ? data.classify(employee, organization, date) : calendarDayClassification(date, null, null);
+        const override = roster?.(employee._id, date);
+        const classification = organization || override
+          ? data.classify(employee, organization, date, override)
+          : calendarDayClassification(date, null, null);
         const dailyRequests = eventsByDay.get(`${calendarId(employee)}:${date}`) || [];
         const events = dailyRequests.map(({ kind, request, day }) =>
           calendarRequestEvent(ctx.actor, ctx.scope, employee, organization, kind, request, day)
@@ -226,6 +234,7 @@ async function visitCalendarRows(ctx: Awaited<ReturnType<typeof context>>, visit
           dayType: classification.dayType, holiday: classification.holiday, schedule: classification.schedule,
           events, assignmentSource: history ? "history" : organization ? "current_assignment_fallback" : "missing_history",
           timezone: classification.timezone,
+          shiftName: override?.kind === "shift" ? override.name : null,
         });
         if (stop) return diagnostics;
       }
@@ -256,7 +265,14 @@ export async function getCalendarSummaryService(req: any, res: Response, next: N
         if (!item) { item = { name: row.holiday.name, type: row.holiday.type, isHalfDay: row.holiday.isHalfDay, employees: 0 }; day.holidays.push(item); }
         item.employees += 1;
       }
-      if (ctx.scope === "mine") day.events.push(...row.events);
+      if (ctx.scope === "mine") {
+        day.events.push(...row.events);
+        if (row.schedule.isWorkingDay && row.dayType !== "mandatory_holiday") {
+          Object.assign(day, {
+            shift: { name: row.shiftName, start: row.schedule.startTime, end: row.schedule.endTime, timezone: row.timezone },
+          });
+        }
+      }
     });
     return res.json({ success: true, data: { scope: ctx.scope, fromDate: ctx.dates[0], toDate: ctx.dates[ctx.dates.length - 1], days: [...days.values()], diagnostics } });
   } catch (error) { next(error); }

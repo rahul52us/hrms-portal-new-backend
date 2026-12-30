@@ -5,6 +5,7 @@ import Department from "../../schemas/Department/Department.schema";
 import EmployeeAssignmentHistory from "../../schemas/EmployeeAssignment/EmployeeAssignmentHistory.schema";
 import LeaveRequest from "../../schemas/Leave/LeaveRequest.schema";
 import RemoteWorkRequest from "../../schemas/Request/RemoteWorkRequest.schema";
+import { RosterDay } from "../../schemas/WorkforcePolicy/RosterDay.schema";
 import User from "../../schemas/User/User";
 import HolidayCalendarVersion from "../../schemas/WorkforcePolicy/HolidayCalendarVersion.schema";
 import AttendancePolicyVersion from "../../schemas/WorkforcePolicy/AttendancePolicyVersion.schema";
@@ -116,6 +117,7 @@ async function main() {
     }])
   );
   mock(HolidayCalendarVersion, "find", () => query([]));
+  mock(RosterDay, "find", () => ({ session: () => query([]) }));
   mock(EmployeeAssignmentHistory, "find", (match) =>
     query(
       selected(match).map((employee) => ({
@@ -231,9 +233,9 @@ async function main() {
       "Published attendance policy assignments must resolve in the batched overview"
     );
     assert.equal(result.pagination.total, 10000);
-    assert.equal(queries, 246, "Queries scale by 250-employee batches, not per employee");
+    assert.equal(queries, 286, "Queries scale by 250-employee batches, not per employee");
     console.log(
-      `10,000-employee attendance batching test passed (246 mocked queries, ${Date.now() - started}ms)`
+      `10,000-employee attendance batching test passed (${queries} mocked queries, ${Date.now() - started}ms)`
     );
   } finally {
     originals.reverse().forEach((restore) => restore());

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { applyRoster, publishedRoster } from "../roster/publishedRoster";
 import User from "../../schemas/User/User";
 import History from "../../schemas/EmployeeAssignment/EmployeeAssignmentHistory.schema";
 import Assignment from "../../schemas/WorkforcePolicy/WorkforcePolicyAssignment.schema";
@@ -79,6 +80,7 @@ export async function buildOperationsDays(company: any, employees: any[], dates:
     q(RemotePolicy.find({ company, policy: { $in: resources("remote_work_policy") }, status: "published", effectiveFrom: { $lte: end } })).select("policy status effectiveFrom versionNumber").lean(),
     q(DayControl.find({ company, employee: { $in: ids }, attendanceDate: { $gte: from, $lte: to } })).lean(),
   ]);
+  const roster = await publishedRoster(company, ids, from, to, session);
   if (proposal) policies.push(proposal.version);
   const cycles = policies.some((policy: any) => usesPayrollCutoff(policy.rules)) ? await loadTimesheetCycles(company, from, to, session) : null;
   const clockCache = new Map<string, any>(), rows: any[] = [], todayCache = new Map<string, string>();
@@ -91,7 +93,20 @@ export async function buildOperationsDays(company: any, employees: any[], dates:
     const employeeId = tsId(employee), organization = effectiveOrganization(employee, indexed.get(`history:${employeeId}`) || [], date);
     const scopeValues = [["company", ""], ["employee", employeeId], ["department", tsId(organization.department)], ["team", tsId(organization.teamId)], ["location", tsId(organization.officeLocation)]];
     const resolve = (kind: string, versions: any[]) => selectCalendarPolicy(scopeValues.flatMap(([type, value]) => assignmentIndex.get(`${kind}:${type}:${value}`) || []), versions, date);
-    const context = buildEmployeeDayContext({ attendanceDate: date, policyResolution: { employee, at: new Date(`${date}T00:00:00Z`), organizationAssignment: organization, workSchedule: resolve("work_schedule", schedules), holidayCalendar: resolve("holiday_calendar", calendars), timesheetPolicy: resolve("timesheet_policy", policies), attendancePolicy: resolve("attendance_policy", attendancePolicies), leavePolicy: resolve("leave_policy", leavePolicies), remoteWorkPolicy: resolve("remote_work_policy", remotePolicies) } });
+    const context = buildEmployeeDayContext({
+      attendanceDate: date,
+      policyResolution: {
+        employee,
+        at: new Date(`${date}T00:00:00Z`),
+        organizationAssignment: organization,
+        workSchedule: applyRoster(resolve("work_schedule", schedules), roster(employeeId, date)),
+        holidayCalendar: resolve("holiday_calendar", calendars),
+        timesheetPolicy: resolve("timesheet_policy", policies),
+        attendancePolicy: resolve("attendance_policy", attendancePolicies),
+        leavePolicy: resolve("leave_policy", leavePolicies),
+        remoteWorkPolicy: resolve("remote_work_policy", remotePolicies),
+      },
+    });
     const record = (indexed.get(`record:${employeeId}`) || []).find((r) => r.attendanceDate === date), sheet = (indexed.get(`sheet:${employeeId}`) || []).find((s) => s.attendanceDate === date);
     const day = buildTimesheetDay({ employee: { ...employee, is_enabled: true }, context, record, leaves: indexed.get(`leave:${employeeId}`) || [], assigned: (indexed.get(`membership:${employeeId}`) || []).some((m) => m.effectiveFrom <= date && (!m.effectiveTo || m.effectiveTo >= date)), now, clockCache, control: (indexed.get(`control:${employeeId}`) || []).find((c) => c.attendanceDate === date), cycle: cycles?.get(date) });
     const zone = context.timezone || "UTC";

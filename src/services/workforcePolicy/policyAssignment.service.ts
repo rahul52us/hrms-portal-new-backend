@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { applyRoster, publishedRoster } from "../roster/publishedRoster";
 import { NextFunction, Response } from "express";
 import { generateError } from "../../config/Error/functions";
 import Department from "../../schemas/Department/Department.schema";
@@ -779,6 +780,11 @@ export async function resolveEmployeePolicyData(options: {
     const version = await versionPromise;
     resolved[resourceType] = version ? { assignment, version } : null;
   }
+
+  // Dated overrides take precedence over all ordinary schedule assignments.
+  const date = at.toISOString().slice(0, 10);
+  const roster = await publishedRoster(employee.company, [employee._id], date, date);
+  resolved.work_schedule = applyRoster(resolved.work_schedule, roster(employee._id, date));
 
   const warnings = [];
   if (!resolved.attendance_policy) warnings.push("No attendance policy is effective for this employee and date");

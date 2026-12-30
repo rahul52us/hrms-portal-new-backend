@@ -19,6 +19,7 @@ import attendanceRouting from "./attendance.routing";
 import remoteWorkRouting from "./remoteWork.routing";
 import compOffRouting from "./compOff.routing";
 import calendarRouting from "./calendar.routing";
+import rosterRouting from "./roster.routing";
 import payrollRouting from "./payroll.routing";
 import projectsRouting from "./projects.routing";
 import timesheetsRouting from "./timesheets.routing";
@@ -48,6 +49,7 @@ const importRoutings = (app: any) => {
   app.use('/api/remote-work', remoteWorkRouting);
   app.use('/api/comp-off', compOffRouting);
   app.use('/api/calendar', calendarRouting);
+  app.use('/api/roster', rosterRouting);
   app.use('/api/payroll', payrollRouting);
   app.use('/api/projects', projectsRouting);
   app.use('/api/timesheets', timesheetsRouting);

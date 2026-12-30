@@ -9,6 +9,7 @@ import HolidayCalendarVersion from "../../schemas/WorkforcePolicy/HolidayCalenda
 import LeaveRequest from "../../schemas/Leave/LeaveRequest.schema";
 import RemoteWorkRequest from "../../schemas/Request/RemoteWorkRequest.schema";
 import { getCalendarSummaryService } from "./calendar.service";
+import { RosterDay } from "../../schemas/WorkforcePolicy/RosterDay.schema";
 
 const company = new mongoose.Types.ObjectId("aaaaaaaaaaaaaaaaaaaaaaaa");
 const department = new mongoose.Types.ObjectId("bbbbbbbbbbbbbbbbbbbbbbbb");
@@ -47,6 +48,7 @@ async function main() {
   const request = { _id: new mongoose.Types.ObjectId(), employee: employees[0]._id, leaveTypeNameSnapshot: "Casual Leave", leaveUnit: "days", status: "approved", fromDate: "2026-09-14", toDate: "2026-09-14", dayBreakdown: [{ attendanceDate: "2026-09-14", chargedUnits: 1, portion: "full" }] };
   mock(LeaveRequest, "find", (match) => query(match.employee.$in.some((id: any) => String(id) === String(request.employee)) ? [request, { ...request, _id: new mongoose.Types.ObjectId() }] : []));
   mock(RemoteWorkRequest, "find", () => query([]));
+  mock(RosterDay, "find", () => ({ session: () => query([]) }));
   const started = Date.now();
   let result: any;
   let error: any;
@@ -58,8 +60,8 @@ async function main() {
     assert.equal(result.data.days.find((day: any) => day.date === "2026-09-13").weeklyOff, 10000);
     assert.equal(result.data.days.find((day: any) => day.date === "2026-09-14").onLeave, 1, "Duplicate requests still count the employee once");
     assert.ok(result.data.days.every((day: any) => day.events.length === 0));
-    assert.equal(queries, 205, "Queries scale with 250-employee batches, not employee/day combinations");
-    console.log(`10,000-employee calendar batching test passed (205 mocked queries, ${Date.now() - started}ms)`);
+    assert.equal(queries, 245, "Queries scale with 250-employee batches, not employee/day combinations");
+    console.log(`10,000-employee calendar batching test passed (${queries} mocked queries, ${Date.now() - started}ms)`);
   } finally { originals.reverse().forEach((restore) => restore()); }
 }
 main().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { applyRoster, publishedRoster } from "../roster/publishedRoster";
 import User from "../../schemas/User/User";
 import History from "../../schemas/EmployeeAssignment/EmployeeAssignmentHistory.schema";
 import WorkforceAssignment from "../../schemas/WorkforcePolicy/WorkforcePolicyAssignment.schema";
@@ -44,7 +45,7 @@ export async function loadMyTimesheetPlanner(company: mongoose.Types.ObjectId, e
   // Load configuration once for this employee's historical scopes, never the company roster.
   const assignments: any[] = await WorkforceAssignment.find({ company, resourceType: { $in: ["work_schedule", "holiday_calendar", "timesheet_policy"] }, effectiveFrom: { $lte: end }, $and: [{ $or: [{ effectiveTo: null }, { effectiveTo: { $gt: start } }] }, { $or: scopeMatches }] }).sort({ priority: -1, effectiveFrom: -1, createdAt: -1 }).lean();
   const resources = (type: string) => assignments.filter((a) => a.resourceType === type).map((a) => a.resource);
-  const [schedules, calendars, policies, records, leaves, memberships, sheets, controls] = await Promise.all([
+  const [schedules, calendars, policies, records, leaves, memberships, sheets, controls, roster] = await Promise.all([
     ScheduleVersion.find({ company, schedule: { $in: resources("work_schedule") }, status: "published", effectiveFrom: { $lte: end } }).lean(),
     HolidayVersion.find({ company, calendar: { $in: resources("holiday_calendar") }, status: "published", effectiveFrom: { $lte: end } }).lean(),
     PolicyVersion.find({ company, policy: { $in: resources("timesheet_policy") }, status: "published", effectiveFrom: { $lte: end } }).lean(),
@@ -53,6 +54,7 @@ export async function loadMyTimesheetPlanner(company: mongoose.Types.ObjectId, e
     ProjectAssignment.find({ company, employee: employeeId, status: "assigned", effectiveFrom: { $lte: to }, $or: [{ effectiveTo: null }, { effectiveTo: { $gte: from } }] }).select("effectiveFrom effectiveTo").lean(),
     Timesheet.find({ company, employee: employeeId, $or: [{ attendanceDate: { $gte: from, $lte: to } }, ...Object.values(periods).map((p) => ({ attendanceDate: { $gte: p.from, $lte: p.to } }))] }).select("attendanceDate status revision loggedMinutes requiredMinutes payrollLockedAt").limit(85).lean(),
     DayControl.find({ company, employee: employeeId, attendanceDate: { $gte: from, $lte: to } }).lean(),
+    publishedRoster(company, [employeeId], from, to),
   ]);
   const cycles = policies.some((policy: any) => usesPayrollCutoff(policy.rules)) ? await loadTimesheetCycles(company, from, to) : null;
   const data = [];
@@ -62,7 +64,8 @@ export async function loadMyTimesheetPlanner(company: mongoose.Types.ObjectId, e
     const scopes: any[] = [["company", ""], ["employee", String(employeeId)], ["department", String(history?.department || "")], ["team", String(history?.teamId || "")], ["location", String(organization.officeLocation || "")]];
     const resolve = (type: string, versions: any[]) => selectCalendarPolicy(assignments.filter((a) => a.resourceType === type && scopes.some(([scope, id]) => a.scopeType === scope && String(a.scopeId || "") === id)), versions, date);
     const context = buildEmployeeDayContext({ attendanceDate: date, policyResolution: { employee, at: parseAttendanceDate(date).date, organizationAssignment: organization,
-      workSchedule: resolve("work_schedule", schedules), holidayCalendar: resolve("holiday_calendar", calendars), timesheetPolicy: resolve("timesheet_policy", policies) } });
+      workSchedule: applyRoster(resolve("work_schedule", schedules), roster(employeeId, date)),
+      holidayCalendar: resolve("holiday_calendar", calendars), timesheetPolicy: resolve("timesheet_policy", policies) } });
     const day = buildTimesheetDay({ employee, context, record: records.find((r: any) => r.attendanceDate === date), leaves: leaves as any[], assigned: memberships.some((m: any) => m.effectiveFrom <= date && (!m.effectiveTo || m.effectiveTo >= date)), now, control: controls.find((c: any) => c.attendanceDate === date), cycle: cycles?.get(date) });
     data.push(plannerDaySummary(day, sheets.find((s: any) => s.attendanceDate === date), today));
   }
