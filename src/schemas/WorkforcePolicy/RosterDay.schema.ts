@@ -22,7 +22,7 @@ export type RosterDayData = {
 };
 
 // Snapshot the server-resolved version, never a rules object supplied by the browser.
-const choice = new Schema<RosterChoice>({
+export const choice = new Schema<RosterChoice>({
   kind: { type: String, required: true, enum: ["shift", "off", "default"] },
   schedule: { type: Schema.Types.ObjectId, ref: "WorkSchedule" },
   version: { type: Schema.Types.ObjectId, ref: "WorkScheduleVersion" },

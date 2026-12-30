@@ -7,6 +7,7 @@ import { canExportAssets } from "./assetTransfer.utils";
 import { ASYNC_EXPORT_LIMITS as LIMITS, assertExportOwner, exportEvent, exportFilters, exportHash, exportJobDto, exportKey } from "./assetExport.utils";
 import { EXPORT_ARTIFACT_FIELDS, streamExportArtifact } from "./assetExport.storage";
 import { wakeAssetExports } from "./assetExport.worker";
+import { ensureExportModel } from "./assetExport.runtime";
 import Location from "../../schemas/OfficeLocation/OfficeLocation.schema";
 import { AssetCategory, BUILTIN_ASSET_CATEGORIES } from "../../schemas/Assets/AssetCategory.schema";
 
@@ -15,7 +16,11 @@ async function owned(ctx: AssetContext, id: string, session?: mongoose.ClientSes
   const job: any = await Job.findOne({ _id: objectId(id, "export job id"), company: ctx.company, requestedBy: ctx.actor._id }).select("+artifact").session(session || null).lean();
   if (!job) throw generateError("Export job not found", 404); return job;
 }
-async function initialize() { for (const model of [Job, Artifact, Chunk, Event, Control]) await model.init(); }
+async function initialize() {
+  for (const model of [Job, Artifact, Chunk, Event, Control]) {
+    await ensureExportModel(model);
+  }
+}
 async function replay(ctx: AssetContext, key: string, hash: string, session?: mongoose.ClientSession) {
   const event: any = await Event.findOne({ company: ctx.company, actor: ctx.actor._id, requestId: key }).select("+requestHash").session(session || null).lean();
   if (event && event.requestHash !== hash) throw generateError("Request id already used for another export operation", 409); return event;

@@ -4,8 +4,8 @@ import { APPROVAL_STEP_TYPES } from "./ApprovalWorkflowVersion.schema";
 
 export interface ApprovalInstanceI extends Document {
   company: mongoose.Types.ObjectId;
-  requestType: (typeof APPROVAL_REQUEST_TYPES)[number];
-  requestModel: "LeaveRequest" | "LeaveCancellationRequest" | "LeaveEncashmentRequest" | "RemoteWorkRequest" | "CompOffClaim" | "AttendanceRegularizationRequest" | "AttendanceOvertimeReview" | "TimesheetSubmission";
+  requestType: (typeof APPROVAL_REQUEST_TYPES)[number] | "roster_request";
+  requestModel: "LeaveRequest" | "LeaveCancellationRequest" | "LeaveEncashmentRequest" | "RemoteWorkRequest" | "CompOffClaim" | "AttendanceRegularizationRequest" | "AttendanceOvertimeReview" | "TimesheetSubmission" | "RosterRequest";
   request: mongoose.Types.ObjectId;
   employee: mongoose.Types.ObjectId;
   routingSource: "workflow" | "reporting_manager";
@@ -81,15 +81,25 @@ const ApprovalHistorySchema = new Schema(
 const ApprovalInstanceSchema = new Schema<ApprovalInstanceI>(
   {
     company: { type: Schema.Types.ObjectId, ref: "Company", required: true, index: true },
-    requestType: { type: String, enum: APPROVAL_REQUEST_TYPES, required: true, index: true },
+    requestType: { type: String, enum: [...APPROVAL_REQUEST_TYPES, "roster_request"], required: true, index: true },
     requestModel: {
       type: String,
-      enum: ["LeaveRequest", "LeaveCancellationRequest", "LeaveEncashmentRequest", "RemoteWorkRequest", "CompOffClaim", "AttendanceRegularizationRequest", "AttendanceOvertimeReview", "TimesheetSubmission"],
+      enum: ["LeaveRequest", "LeaveCancellationRequest", "LeaveEncashmentRequest", "RemoteWorkRequest", "CompOffClaim", "AttendanceRegularizationRequest", "AttendanceOvertimeReview", "TimesheetSubmission", "RosterRequest"],
       required: true,
     },
     request: { type: Schema.Types.ObjectId, refPath: "requestModel", required: true, index: true },
     employee: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
-    routingSource: { type: String, enum: ["workflow", "reporting_manager"], default: "workflow", required: true, validate: { validator: function(this: any, value: string) { return value !== "reporting_manager" || this.requestType === "timesheet_submission" && this.requestModel === "TimesheetSubmission"; }, message: "Default reporting-manager routing is only supported for timesheet submissions" } },
+    routingSource: {
+      type: String, enum: ["workflow", "reporting_manager"], default: "workflow", required: true,
+      validate: {
+        validator: function(this: any, value: string) {
+          return value !== "reporting_manager" ||
+            (this.requestType === "timesheet_submission" && this.requestModel === "TimesheetSubmission") ||
+            (this.requestType === "roster_request" && this.requestModel === "RosterRequest");
+        },
+        message: "Invalid request for reporting-manager routing",
+      },
+    },
     workflow: { type: Schema.Types.ObjectId, ref: "ApprovalWorkflow", default: null, required: function(this: any) { return this.routingSource !== "reporting_manager"; } },
     workflowVersion: { type: Schema.Types.ObjectId, ref: "ApprovalWorkflowVersion", default: null, required: function(this: any) { return this.routingSource !== "reporting_manager"; } },
     workflowVersionNumber: { type: Number, required: true, min: 1 },

@@ -5,7 +5,8 @@ import { Asset } from "../../schemas/Assets/Asset.schema";
 import { AssetExportJob as Job, AssetExportArtifact as Artifact, AssetExportChunk as Chunk, AssetExportEvent as Event } from "../../schemas/Assets/AssetExport.schema";
 import { generateError } from "../../config/Error/functions";
 import { assetCsvCell, assetInventoryValues, ASSET_INVENTORY_HEADERS } from "./assetTransfer.utils";
-import { idString, inventoryMatch } from "./asset.utils";
+import { inventoryMatch } from "./asset.utils";
+import { ensureExportModel, exportErrorDetails, reportExportFailure, reportExportRecovery } from "./assetExport.runtime";
 import { ASYNC_EXPORT_LIMITS as LIMITS, assertExportOwner, exportEvent } from "./assetExport.utils";
 import { cleanupExportArtifact, EXPORT_ARTIFACT_FIELDS, markExportCleanup, stageExportArtifact, uploadExportArtifact } from "./assetExport.storage";
 
@@ -76,8 +77,8 @@ export async function runAssetExport(id: any) {
   } finally { if (cursor) await cursor.close().catch(() => undefined); await snapshot.endSession(); if (file) await markExportCleanup(file._id).catch(() => undefined); }
 }
 
-async function expireAndCleanup() {
-  const now = new Date();
+/** Retire overdue jobs transactionally before any private content is removed. */
+async function expireJobs(now: Date) {
   const expired: any[] = await Job.find({ $or: [{ state: "ready", expiresAt: { $lte: now } }, { state: "queued", createdAt: { $lt: new Date(Date.now() - 24 * 3600000) } }, { state: "running", leaseUntil: { $lt: now }, attempts: { $gte: LIMITS.attempts } }] }).select("_id").limit(25).lean();
   for (const candidate of expired) await mongoose.connection.transaction(async session => {
     const job: any = await Job.findById(candidate._id).select("+artifact +leaseUntil").session(session).lean(); if (!job) return;
@@ -88,27 +89,91 @@ async function expireAndCleanup() {
     if (job.artifact) await Artifact.updateOne({ _id: job.artifact, company: job.company, state: "attached" }, { $set: { state: "cleanup_pending", cleanupAfter: new Date(Date.now() + 15 * 60000) } }, { session });
     await exportEvent(saved, exhausted ? "failed" : "expired", exhausted ? "Maximum abandoned attempts reached" : "Export access expired; private content queued for cleanup", session);
   });
-  const files: any[] = await Artifact.find({ $or: [{ state: "cleanup_pending", cleanupAfter: { $lte: now } }, { state: "staged", createdAt: { $lt: new Date(Date.now() - 24 * 3600000) } }] }).limit(25).lean();
-  for (const file of files) await cleanupExportArtifact(file).catch(() => console.warn("Private asset export cleanup remains pending"));
+}
+
+/** A failed private deletion stays pending and must not block unrelated jobs. */
+async function cleanupFiles(now: Date) {
+  const abandoned = new Date(now.getTime() - 24 * 3600000);
+  const files = await Artifact.find({
+    $or: [
+      { state: "cleanup_pending", cleanupAfter: { $lte: now } },
+      { state: "staged", createdAt: { $lt: abandoned } },
+    ],
+  }).limit(25).lean();
+
+  for (const file of files) {
+    try {
+      await cleanupExportArtifact(file);
+    } catch (error) {
+      console.warn("Private asset export cleanup remains pending", exportErrorDetails(error));
+    }
+  }
+}
+
+/** Retry pruning only after the R2 object has been attached successfully. */
+async function pruneUploadedChunks() {
   const retained: any[] = await Artifact.find({ state: "attached", provider: "r2", chunksPruned: false }).select("_id company").sort({ updatedAt: 1 }).limit(25).lean();
   for (const file of retained) { await Chunk.deleteMany({ company: file.company, artifact: file._id }); await Artifact.updateOne({ _id: file._id, state: "attached" }, { $set: { chunksPruned: true } }); }
 }
-let started = false, running = false;
+let started = false;
+let running = false;
+
+/** Run one bounded pass; cron, startup and request wake-ups share the same guard. */
 export async function runAssetExportQueue(maxJobs = 2) {
-  if (running) return; running = true;
+  if (running) return;
+  running = true;
+  let stage = "initialize";
+
   try {
-    for (const model of [Job, Artifact, Chunk, Event]) await model.init();
-    await expireAndCleanup();
-    const jobs: any[] = await Job.find({ active: true, attempts: { $lt: LIMITS.attempts }, $or: [{ state: "queued" }, { state: "running", leaseUntil: { $lt: new Date() } }] }).sort({ createdAt: 1, _id: 1 }).select("_id").limit(Math.min(5, Math.max(1, maxJobs))).lean();
+    for (const model of [Job, Artifact, Chunk, Event]) {
+      stage = `initialize ${model.modelName}`;
+      await ensureExportModel(model);
+    }
+
+    const now = new Date();
+    stage = "expire jobs";
+    await expireJobs(now);
+    stage = "find expired files";
+    await cleanupFiles(now);
+    stage = "prune R2 staging chunks";
+    await pruneUploadedChunks();
+
+    stage = "poll queue";
+    const jobs = await Job.find({
+      active: true,
+      attempts: { $lt: LIMITS.attempts },
+      $or: [{ state: "queued" }, { state: "running", leaseUntil: { $lt: new Date() } }],
+    }).sort({ createdAt: 1, _id: 1 }).select("_id").limit(Math.min(5, Math.max(1, maxJobs))).lean();
+
+    stage = "process job";
     for (const job of jobs) await runAssetExport(job._id);
-  } finally { running = false; }
+    reportExportRecovery();
+  } catch (error) {
+    reportExportFailure(stage, error);
+    throw error;
+  } finally {
+    running = false;
+  }
 }
+
+/** The CLI must receive failures; scheduled calls retry on the next tick after logging. */
+async function scheduledPass() {
+  try {
+    await runAssetExportQueue();
+  } catch {
+    // The queue already reported the sanitized failure and released the running guard.
+  }
+}
+
 export function wakeAssetExports() {
   if (process.env.NODE_ENV === "test" || process.env.VERCEL || process.env.ASSET_EXPORT_WORKER_ENABLED === "false") return;
-  setImmediate(() => { void runAssetExportQueue().catch(() => console.error("Asset export worker needs attention")); });
+  setImmediate(scheduledPass);
 }
+
 export function startAssetExportWorker() {
   if (started || process.env.NODE_ENV === "test" || process.env.ASSET_EXPORT_WORKER_ENABLED === "false") return false;
-  started = true; cron.schedule("* * * * *", () => { void runAssetExportQueue().catch(() => console.error("Asset export worker needs attention")); }, { timezone: "UTC" });
-  wakeAssetExports(); return true;
+  started = true;
+  cron.schedule("* * * * *", scheduledPass, { timezone: "UTC" });
+  wakeAssetExports();
+  return true;
 }

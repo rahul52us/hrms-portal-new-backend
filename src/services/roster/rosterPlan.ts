@@ -9,7 +9,8 @@ import { classifyEmployeeDay } from "../attendance/employeeDayContext.utils";
 import {
   calendarEmployeeActive, calendarOrganizationAccess, effectiveOn, selectCalendarPolicy,
 } from "../calendar/calendar.utils";
-import { dateInZone } from "../timesheet/timesheet.utils";
+import { addDateDays, dateInZone } from "../timesheet/timesheet.utils";
+import { boundaryDays, checkRest, ShiftChange } from "./rosterRest";
 import { loadRosterGuards } from "./rosterGuards";
 
 export type Person = {
@@ -19,6 +20,7 @@ export type Person = {
   department?: string;
   team?: string;
   officeLocation?: Types.ObjectId;
+  reportingManager?: Types.ObjectId;
 };
 
 /** Apply historical HR scope as well as the current employee filter. */
@@ -40,6 +42,7 @@ export function shiftLabel(choice?: RosterChoice | null) {
     kind: choice.kind,
     name: choice.name,
     scheduleId: choice.schedule,
+    versionId: choice.version,
     versionNumber: choice.versionNumber,
     start: choice.rules?.startTime,
     end: choice.rules?.endTime,
@@ -58,11 +61,15 @@ export async function loadRosterPlan(
   people: Person[],
   dates: string[],
   canManage: boolean,
-  session: ClientSession | null = null
+  session: ClientSession | null = null,
+  checkNeighbors = false
 ) {
   const ids = people.map(person => person._id);
-  const from = new Date(dates[0]);
-  const to = new Date(dates[dates.length - 1]);
+  const padding = checkNeighbors ? boundaryDays : 0;
+  const first = addDateDays(dates[0], -padding);
+  const last = addDateDays(dates[dates.length - 1], padding);
+  const from = new Date(first);
+  const to = new Date(last);
   const during = {
     company,
     effectiveFrom: { $lte: to },
@@ -71,7 +78,7 @@ export async function loadRosterPlan(
 
   const histories = await History.find({ ...during, employee: { $in: ids } })
     .session(session).sort({ effectiveFrom: -1 })
-    .select("employee department departmentNameSnapshot teamId teamNameSnapshot officeLocation effectiveFrom effectiveTo")
+    .select("employee department departmentNameSnapshot teamId teamNameSnapshot officeLocation reportingManager effectiveFrom effectiveTo")
     .lean();
 
   const assignments = await Assignment.find({
@@ -112,7 +119,7 @@ export async function loadRosterPlan(
     versionsBySchedule.get(key)!.push(version);
   }
 
-  const rows = await RosterDay.find({ company, employee: { $in: ids }, date: { $in: dates } })
+  const rows = await RosterDay.find({ company, employee: { $in: ids }, date: { $gte: first, $lte: last } })
     .session(session).lean();
   const saved = new Map(rows.map(row => [`${row.employee}:${row.date}`, row]));
   const guard = await loadRosterGuards(company, ids, dates, session);
@@ -139,10 +146,10 @@ export async function loadRosterPlan(
     };
   }
 
-  function cell(person: Person, date: string) {
+  /** Neighbor checks use the live schedule, even over an HR coverage boundary. */
+  function scheduleFor(person: Person, date: string) {
     const employee = String(person._id);
     const history = histories.find(h => String(h.employee) === employee && effectiveOn(h, date));
-    if (!canSeeRosterDate(actor, person, history)) return null;
 
     const scopes: Record<string, string> = {
       company: "",
@@ -158,6 +165,14 @@ export async function loadRosterPlan(
     const fallback = base ? snapshot(base, workingDay ? "shift" : "off") : null;
     const row = saved.get(`${employee}:${date}`);
     const current = row?.published || fallback;
+    return { row, fallback, current, history };
+  }
+
+  function cell(person: Person, date: string) {
+    const employee = String(person._id);
+    const { row, fallback, current, history } = scheduleFor(person, date);
+    // Self-service supplies only the authenticated employee and verified peers.
+    if (actor !== null && !canSeeRosterDate(actor, person, history)) return null;
     const zone = current?.rules?.timezone || fallback?.rules?.timezone;
     let blocked = guard(employee, date);
     if (!calendarEmployeeActive(person, date)) blocked = "Outside employment dates";
@@ -187,12 +202,33 @@ export async function loadRosterPlan(
       return snapshot(version, kind);
     }
 
-    return { row, fallback, blocked, resolve };
+    return { row, fallback, current, blocked, resolve, manager: history?.reportingManager || person.reportingManager };
   }
 
+  const lastRequested = dates[dates.length - 1];
   const options = canManage ? schedules
-    .filter(s => s.status === "active" && versionsBySchedule.has(String(s._id)))
+    .filter(s => {
+      if (s.status !== "active") return false;
+      const version = versionsBySchedule.get(String(s._id))?.find(v => effectiveOn(v, lastRequested));
+      // A self-service lookup covers one day. Omit expired alternatives in other timezones.
+      return !!version && (actor !== null || lastRequested >= today(version.rules.timezone));
+    })
     .map(s => ({ id: s._id, name: s.name, code: s.code })) : [];
 
-  return { cell, options };
+  function validateRest(changes: ShiftChange[]) {
+    if (!checkNeighbors) throw new Error("Missing roster boundary dates");
+    const byId = new Map(people.map(person => [String(person._id), person]));
+    const cache = new Map<string, RosterChoice | null>();
+    checkRest(changes, (employee, date) => {
+      const key = `${employee}:${date}`;
+      if (!cache.has(key)) {
+        const person = byId.get(employee)!;
+        const live = calendarEmployeeActive(person, date) ? scheduleFor(person, date).current : null;
+        cache.set(key, live);
+      }
+      return cache.get(key)!;
+    });
+  }
+
+  return { cell, options, validateRest };
 }

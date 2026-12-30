@@ -14,6 +14,9 @@ import {
   normalizeRole, resolvePolicyCompany, validateObjectId, WORKFORCE_ROLE_PATTERN,
 } from "../workforcePolicy/workforcePolicy.utils";
 import { canSeeRosterDate, loadRosterPlan, Person, shiftLabel } from "./rosterPlan";
+import { RosterRotation } from "../../schemas/WorkforcePolicy/RosterRotation.schema";
+import { activeRotation, createPattern, rotationStep } from "./rosterRotation";
+import { lockSchedules, minimumRestMinutes, ShiftChange } from "./rosterRest";
 
 const fields = "_id name code department team officeLocation joiningDate createdAt employmentEndDate";
 const pageSize = 20;
@@ -53,7 +56,7 @@ async function context(req: any, write = false) {
   return { actor, company, match, canManage };
 }
 
-function pageNumber(value: unknown) {
+export function pageNumber(value: unknown) {
   const page = Number(value ?? 1);
   if (!Number.isSafeInteger(page) || page < 1 || page > 100000) {
     throw generateError("Invalid page number", 400);
@@ -102,8 +105,35 @@ export async function listRoster(req: any, res: Response, next: NextFunction) {
 
     return res.json({
       success: true,
-      data: { employees, options: plan.options, canManage, page, total, pages: Math.max(1, Math.ceil(total / pageSize)) },
+      data: { employees, options: plan.options, canManage, minimumRestMinutes: minimumRestMinutes(),
+        page, total, pages: Math.max(1, Math.ceil(total / pageSize)) },
     });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Patterns are company-wide templates. Generation still checks every employee/date. */
+export async function rotations(req: any, res: Response, next: NextFunction) {
+  try {
+    const { company } = await context(req, true);
+    if (req.method === "GET") {
+      const items = await RosterRotation.find({ company, archivedAt: null })
+        .select("name effectiveFrom steps").sort({ name: 1 }).lean();
+      return res.json({ success: true, data: { items } });
+    }
+
+    const actor = getPolicyActorId(req);
+    if (req.params.rotationId) {
+      const _id = validateObjectId(req.params.rotationId, "rotation");
+      const result = await RosterRotation.updateOne({ company, _id, archivedAt: null },
+        { $set: { archivedAt: new Date(), archivedBy: actor } });
+      if (!result.matchedCount) throw generateError("Rotation is unavailable", 404);
+      return res.json({ success: true, data: { _id } });
+    }
+
+    const pattern = await createPattern(company, actor, req.body || {});
+    return res.status(201).json({ success: true, data: { _id: pattern._id } });
   } catch (error) {
     next(error);
   }
@@ -185,7 +215,9 @@ export function rosterAction(action: Action) {
   return async (req: any, res: Response, next: NextFunction) => {
     try {
       const { company, actor, match } = await context(req, true);
-      const targets = parseTargets(req.body?.entries, action);
+      const rotationId = req.body?.rotationId;
+      if (rotationId && action !== "draft") throw generateError("Rotations generate drafts only", 400);
+      const targets = parseTargets(req.body?.entries, rotationId ? "validate" : action);
       const reason = String(req.body.reason || "").trim();
       if (reason.length > 500 || (action === "publish" && reason.length < 3)) {
         throw generateError("Provide a publication reason of 3 to 500 characters", 422);
@@ -196,12 +228,16 @@ export function rosterAction(action: Action) {
       const dates = [...new Set(targets.map(t => t.date))].sort();
 
       await mongoose.connection.transaction(async session => {
+        if (action === "publish") await lockSchedules(company, ids, session);
+        const rotation = rotationId ? await activeRotation(company, rotationId, session) : null;
         const people: Person[] = await User.find({ ...match, _id: { $in: ids } })
           .session(session).select(fields).lean();
         if (people.length !== ids.length) throw generateError("Employee not found or outside your coverage", 403);
 
         const byId = new Map(people.map(person => [String(person._id), person]));
-        const plan = await loadRosterPlan(company, actor, people, dates, true, session);
+        const checkRest = action === "validate" || action === "publish";
+        const plan = await loadRosterPlan(company, actor, people, dates, true, session, checkRest);
+        const changes: ShiftChange[] = [];
         const events = [];
         const writes = [];
         const at = new Date();
@@ -217,7 +253,11 @@ export function rosterAction(action: Action) {
 
           let draft = row?.draft || null;
           let published = row?.published || null;
-          if (action === "draft") {
+          if (rotation) {
+            if (draft) throw generateError("Review existing drafts before applying a rotation", 409);
+            const step = rotationStep(rotation, target.date);
+            draft = cell.resolve(step.kind === "off" ? "off" : "shift", step.scheduleId?.toString());
+          } else if (action === "draft") {
             draft = cell.resolve(target.kind!, target.scheduleId);
           } else if (action === "discard") {
             // Even a locked day may drop an uncommitted edit. Live data is untouched.
@@ -227,6 +267,8 @@ export function rosterAction(action: Action) {
             if (String(checked.version) !== String(draft.version)) {
               throw generateError("Shift version changed. Save the affected draft again before publishing.", 409);
             }
+            changes.push({ employee: target.employeeId, date: target.date,
+              shift: draft.kind === "default" ? cell.fallback : draft });
             if (action === "validate") continue;
             published = draft.kind === "default" ? null : draft;
             draft = null;
@@ -249,11 +291,12 @@ export function rosterAction(action: Action) {
             action,
             previous: action === "publish" ? row?.published || cell.fallback : row?.draft,
             next: action === "publish" ? published || cell.fallback : draft,
-            reason,
+            reason: rotation ? "Rotation: " + rotation.name : reason,
             at,
           });
         }
 
+        if (checkRest) plan.validateRest(changes);
         if (action === "validate") return;
         const result = await RosterDay.bulkWrite(writes, { session });
         if (result.matchedCount + result.upsertedCount !== targets.length) throw generateError(staleMessage, 409);

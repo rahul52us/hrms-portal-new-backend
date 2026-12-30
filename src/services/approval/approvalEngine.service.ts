@@ -14,7 +14,7 @@ import {
 import { approvalWorkflowVersionSupportsRequestType } from "./approvalWorkflowVersion.utils";
 
 type RequestType = "leave_request" | "leave_encashment_request" | "remote_work_request" | "comp_off_claim" | "attendance_regularization_request" | "attendance_overtime_review" | "timesheet_submission";
-type RequestModel = "LeaveRequest" | "LeaveCancellationRequest" | "LeaveEncashmentRequest" | "RemoteWorkRequest" | "CompOffClaim" | "AttendanceRegularizationRequest" | "AttendanceOvertimeReview" | "TimesheetSubmission";
+type RequestModel = "LeaveRequest" | "LeaveCancellationRequest" | "LeaveEncashmentRequest" | "RemoteWorkRequest" | "CompOffClaim" | "AttendanceRegularizationRequest" | "AttendanceOvertimeReview" | "TimesheetSubmission" | "RosterRequest";
 
 function text(value: unknown) {
   return String(value || "").trim();
@@ -272,14 +272,28 @@ function approvalResult(instance: any) {
   };
 }
 
-export async function createReportingManagerTimesheetApproval(options: {
+type ManagerApproval = {
   company: mongoose.Types.ObjectId; requestId: mongoose.Types.ObjectId; employee: any;
   actorId: mongoose.Types.ObjectId; session: ClientSession;
-}) {
+};
+
+export function createReportingManagerTimesheetApproval(options: ManagerApproval) {
+  return createManagerApproval(options, "TimesheetSubmission");
+}
+
+export function createRosterApproval(options: ManagerApproval) {
+  return createManagerApproval(options, "RosterRequest");
+}
+
+/** Fixed routes snapshot the manager without requiring a company workflow template. */
+async function createManagerApproval(options: ManagerApproval, requestModel: "TimesheetSubmission" | "RosterRequest") {
   const manager = await activeUser(options.company, options.employee.reportingManager, options.session);
-  if (!manager || String(manager._id) === String(options.employee._id)) throw generateError("Assign an active reporting manager before submitting a timesheet", 422);
+  const roster = requestModel === "RosterRequest";
+  if (!manager || String(manager._id) === String(options.employee._id)) {
+    throw generateError("Assign an active reporting manager before submitting a " + (roster ? "shift request" : "timesheet"), 422);
+  }
   const [instance] = await ApprovalInstance.create([{
-    company: options.company, requestType: "timesheet_submission", requestModel: "TimesheetSubmission",
+    company: options.company, requestType: roster ? "roster_request" : "timesheet_submission", requestModel,
     request: options.requestId, employee: options.employee._id, routingSource: "reporting_manager",
     workflow: null, workflowVersion: null, workflowVersionNumber: 1, workflowNameSnapshot: "Reporting manager",
     status: "pending", currentStepOrder: 1,
