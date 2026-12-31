@@ -562,6 +562,7 @@ async function policyDetails(record: any, context: any) {
   const attendanceVersionId =
     record?.attendancePolicyVersion || references.attendancePolicy?.versionId;
   const workScheduleId = record?.workSchedule || references.workSchedule?.resourceId;
+  const roster = record ? record.rosterSnapshot : references.workSchedule?.roster;
   const workScheduleVersionId =
     record?.workScheduleVersion || references.workSchedule?.versionId;
   const holidayCalendarId = record?.holidayCalendar || references.holidayCalendar?.resourceId;
@@ -607,13 +608,14 @@ async function policyDetails(record: any, context: any) {
           scopeType: references.attendancePolicy?.scopeType || null,
         }
       : null,
-    workSchedule: workSchedule
+    workSchedule: workSchedule || roster
       ? {
-          id: idString(workSchedule),
-          name: workSchedule.name,
-          code: workSchedule.code,
-          versionId: idString(workScheduleVersion),
-          versionNumber: workScheduleVersion?.versionNumber || null,
+          id: idString(workScheduleId),
+          name: roster?.name || workSchedule?.name,
+          code: roster?.code || workSchedule?.code,
+          versionId: idString(workScheduleVersionId),
+          versionNumber: roster?.versionNumber || workScheduleVersion?.versionNumber || null,
+          ...(roster ? { rosterRevision: roster.revision, rosterKind: roster.kind } : {}),
           effectiveFrom: workScheduleVersion?.effectiveFrom || null,
           rules: workScheduleVersion?.rules || null,
           scopeType: references.workSchedule?.scopeType || null,

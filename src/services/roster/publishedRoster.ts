@@ -1,6 +1,7 @@
 import { ClientSession, Types } from "mongoose";
 import { RosterChoice, RosterDay } from "../../schemas/WorkforcePolicy/RosterDay.schema";
 import { WORK_SCHEDULE_DAYS } from "../../schemas/WorkforcePolicy/WorkScheduleVersion.schema";
+import type { RosterSnapshot } from "../../schemas/WorkforcePolicy/RosterSnapshot";
 
 /** Batch by employee page so the calendar never needs a query for every cell. */
 export async function publishedRoster(
@@ -40,8 +41,21 @@ export function applyRoster(defaultSchedule: any, choice?: PublishedShift | null
   if (!choice || choice.kind === "default") return defaultSchedule;
 
   const working = choice.kind === "shift";
+  // Older published rows have no revision marker. Do not invent one from a
+  // later draft or change the stored timesheet fingerprint for those dates.
+  const roster: RosterSnapshot | undefined = choice.publishedRevision ? {
+    revision: choice.publishedRevision,
+    kind: choice.kind,
+    name: choice.name,
+    code: choice.code,
+    versionNumber: choice.versionNumber,
+    startTime: choice.rules?.startTime,
+    endTime: choice.rules?.endTime,
+    timezone: choice.rules?.timezone,
+  } : undefined;
   return {
     assignment: {
+      ...(roster ? { roster } : {}),
       resourceType: "work_schedule",
       resource: { _id: choice.schedule, name: choice.name, code: choice.code },
       scopeType: "employee",

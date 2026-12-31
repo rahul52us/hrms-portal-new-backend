@@ -1,5 +1,6 @@
 import type { HolidayEntry } from "../../schemas/WorkforcePolicy/HolidayCalendarVersion.schema";
 import type { WorkScheduleRules } from "../../schemas/WorkforcePolicy/WorkScheduleVersion.schema";
+import type { RosterSnapshot } from "../../schemas/WorkforcePolicy/RosterSnapshot";
 import { generateError } from "../../config/Error/functions";
 
 const DAY_NAMES = [
@@ -89,6 +90,7 @@ export interface EmployeeDayClassification {
 }
 
 export interface EmployeeDayPolicyReference {
+  roster?: RosterSnapshot;
   assignmentId: string | null;
   resourceId: string | null;
   versionId: string | null;
@@ -297,6 +299,7 @@ export function compactPolicyReference(
   if (!resolved) return null;
   const resource = resolved.assignment?.resource;
   return {
+    ...(resolved.assignment?.roster ? { roster: resolved.assignment.roster } : {}),
     assignmentId: idString(resolved.assignment?._id),
     resourceId:
       idString(resource) ||
@@ -342,6 +345,12 @@ export function buildEmployeeDayContext(options: {
     warnings.add("Work schedule and holiday calendar use different timezones");
   }
 
+  const workSchedule = compactPolicyReference(policyResolution.workSchedule);
+  if (workSchedule?.roster) {
+    // Capture net minutes after holiday rules, not the template's gross shift length.
+    workSchedule.roster = { ...workSchedule.roster, expectedMinutes: classification.expectedWorkMinutes };
+  }
+
   return {
     ...classification,
     employee: policyResolution.employee,
@@ -356,7 +365,7 @@ export function buildEmployeeDayContext(options: {
     },
     policyReferences: {
       attendancePolicy: compactPolicyReference(policyResolution.attendancePolicy),
-      workSchedule: compactPolicyReference(policyResolution.workSchedule),
+      workSchedule,
       holidayCalendar: compactPolicyReference(policyResolution.holidayCalendar),
       leavePolicy: compactPolicyReference(policyResolution.leavePolicy),
       remoteWorkPolicy: compactPolicyReference(policyResolution.remoteWorkPolicy),

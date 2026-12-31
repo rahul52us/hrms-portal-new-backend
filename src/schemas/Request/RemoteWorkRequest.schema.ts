@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { RosterSnapshot, rosterSnapshotSchema } from "../WorkforcePolicy/RosterSnapshot";
 
 export const REMOTE_WORK_REQUEST_STATUSES = [
   "submitted",
@@ -13,6 +14,7 @@ export interface RemoteWorkRequestDateI {
   attendanceDate: string;
   portion: "full" | "first_half" | "second_half";
   units: number;
+  rosterSnapshot?: RosterSnapshot;
   dayTypeSnapshot: string;
   expectedWorkMinutesSnapshot?: number | null;
   employeeAssignmentHistory?: mongoose.Types.ObjectId | null;
@@ -80,6 +82,7 @@ const RemoteWorkRequestDateSchema = new Schema<RemoteWorkRequestDateI>(
     attendanceDate: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
     portion: { type: String, enum: ["full", "first_half", "second_half"], default: "full" },
     units: { type: Number, enum: [0.5, 1], required: true },
+    rosterSnapshot: { type: rosterSnapshotSchema, default: undefined },
     dayTypeSnapshot: { type: String, required: true, trim: true },
     expectedWorkMinutesSnapshot: { type: Number, min: 0, default: null },
     employeeAssignmentHistory: { type: Schema.Types.ObjectId, ref: "EmployeeAssignmentHistory", default: null },

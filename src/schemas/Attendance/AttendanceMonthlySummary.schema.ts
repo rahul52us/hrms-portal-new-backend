@@ -1,8 +1,10 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { RosterSnapshot, rosterSnapshotSchema } from "../WorkforcePolicy/RosterSnapshot";
 
 export interface AttendanceMonthlySummaryDayI {
   attendanceDate: string;
   attendanceRecord: mongoose.Types.ObjectId;
+  rosterSnapshot?: RosterSnapshot;
   attendanceRevisionNumber: number;
   status: string;
   dayType: string;
@@ -71,6 +73,7 @@ const AttendanceMonthlySummaryDaySchema = new Schema<AttendanceMonthlySummaryDay
   {
     attendanceDate: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
     attendanceRecord: { type: Schema.Types.ObjectId, ref: "AttendanceRecord", required: true },
+    rosterSnapshot: { type: rosterSnapshotSchema, default: undefined },
     attendanceRevisionNumber: { type: Number, required: true, min: 0 },
     status: { type: String, required: true, trim: true },
     dayType: { type: String, required: true, trim: true },

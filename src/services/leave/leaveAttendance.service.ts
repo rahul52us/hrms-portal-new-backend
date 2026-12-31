@@ -118,6 +118,19 @@ export async function applyApprovedLeaveToAttendance(options: {
     record.workScheduleAssignment = id(day.workScheduleAssignment);
     record.workSchedule = id(day.workSchedule);
     record.workScheduleVersion = id(day.workScheduleVersion);
+    // Leave can create the first attendance record before processing or a punch.
+    // Keep the same shift evidence and hourly leave denominator as those paths.
+    if (day.rosterSnapshot && !record.rosterSnapshot) {
+      const roster = day.rosterSnapshot;
+      record.rosterSnapshot = roster;
+      record.dayTypeSnapshot ??= day.dayType;
+      record.scheduleStartTimeSnapshot ??= roster.startTime;
+      record.scheduleEndTimeSnapshot ??= roster.endTime;
+      if (roster.expectedMinutes != null) {
+        record.expectedWorkMinutesSnapshot ??= roster.expectedMinutes;
+        record.requiresAttendanceSnapshot ??= roster.expectedMinutes > 0;
+      }
+    }
     record.holidayCalendarAssignment = id(day.holidayCalendarAssignment);
     record.holidayCalendar = id(day.holidayCalendar);
     record.holidayCalendarVersion = id(day.holidayCalendarVersion);

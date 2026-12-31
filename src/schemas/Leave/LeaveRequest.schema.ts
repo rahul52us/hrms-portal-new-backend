@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { RosterSnapshot, rosterSnapshotSchema } from "../WorkforcePolicy/RosterSnapshot";
 
 export const LEAVE_REQUEST_STATUSES = [
   "submitted",
@@ -49,6 +50,7 @@ export interface LeaveRequestDayI {
   leavePolicy?: mongoose.Types.ObjectId | null;
   leavePolicyVersion?: mongoose.Types.ObjectId | null;
   leavePolicyVersionNumber?: number | null;
+  rosterSnapshot?: RosterSnapshot;
   workScheduleAssignment?: mongoose.Types.ObjectId | null;
   workSchedule?: mongoose.Types.ObjectId | null;
   workScheduleVersion?: mongoose.Types.ObjectId | null;
@@ -162,6 +164,7 @@ const PolicyReferenceFields = {
   leavePolicy: { type: Schema.Types.ObjectId, ref: "LeavePolicy", default: null },
   leavePolicyVersion: { type: Schema.Types.ObjectId, ref: "LeavePolicyVersion", default: null },
   leavePolicyVersionNumber: { type: Number, min: 1, default: null },
+  rosterSnapshot: { type: rosterSnapshotSchema, default: undefined },
   workScheduleAssignment: { type: Schema.Types.ObjectId, ref: "WorkforcePolicyAssignment", default: null },
   workSchedule: { type: Schema.Types.ObjectId, ref: "WorkSchedule", default: null },
   workScheduleVersion: { type: Schema.Types.ObjectId, ref: "WorkScheduleVersion", default: null },

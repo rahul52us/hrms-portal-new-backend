@@ -86,7 +86,7 @@ export async function validateProposal(request: ShiftRequest, session: ClientSes
     throw generateError("Both employees must have the same active reporting manager.", 409);
   }
 
-  const plan = await loadRosterPlan(company, null, people, [date], true, session, true);
+  const plan = await loadRosterPlan(company, null, people, [date], true, session, "rest");
   const own = plan.cell(person, date)!;
   const theirs = other ? plan.cell(other, date)! : null;
   if (!eligible(own, manager) || (theirs && !eligible(theirs, manager))) {

@@ -18,7 +18,7 @@ import { RosterRotation } from "../../schemas/WorkforcePolicy/RosterRotation.sch
 import { activeRotation, createPattern, rotationStep } from "./rosterRotation";
 import { lockSchedules, minimumRestMinutes, ShiftChange } from "./rosterRest";
 
-const fields = "_id name code department team officeLocation joiningDate createdAt employmentEndDate";
+export const rosterEmployeeFields = "_id name code department team officeLocation joiningDate createdAt employmentEndDate";
 const pageSize = 20;
 const staleMessage = "The roster changed. Reload and review the latest shifts before retrying.";
 type Action = "draft" | "validate" | "publish" | "discard";
@@ -64,25 +64,35 @@ export function pageNumber(value: unknown) {
   return page;
 }
 
+/** Planner, report and export share the same employee scope and range limits. */
+export async function rosterQuery(req: any) {
+  const scope = await context(req);
+  const dates = calendarDates(req.query.fromDate, req.query.toDate);
+  if (dates.length > 31) throw generateError("Choose at most 31 days", 400);
+  const search = String(req.query.search || "").trim();
+  if (search.length > 100) throw generateError("Search is too long", 400);
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search), "i");
+    scope.match.$or = [{ name: pattern }, { code: pattern }];
+  }
+  return { ...scope, dates };
+}
+
+export async function rosterPage(req: any) {
+  const query = await rosterQuery(req);
+  const page = pageNumber(req.query.page);
+  const [people, total] = await Promise.all([
+    User.find(query.match).select(rosterEmployeeFields).sort({ name: 1, _id: 1 })
+      .skip((page - 1) * pageSize).limit(pageSize).lean<Person[]>(),
+    User.countDocuments(query.match),
+  ]);
+  return { ...query, people, page, total, pages: Math.max(1, Math.ceil(total / pageSize)) };
+}
+
 /** Serve at most one month for a fixed-size page, including inherited shifts. */
 export async function listRoster(req: any, res: Response, next: NextFunction) {
   try {
-    const { company, actor, match, canManage } = await context(req);
-    const page = pageNumber(req.query.page);
-    const dates = calendarDates(req.query.fromDate, req.query.toDate);
-    if (dates.length > 31) throw generateError("Choose at most 31 days", 400);
-
-    const search = String(req.query.search || "").trim();
-    if (search.length > 100) throw generateError("Search is too long", 400);
-    if (search) {
-      const pattern = new RegExp(escapeRegex(search), "i");
-      match.$or = [{ name: pattern }, { code: pattern }];
-    }
-
-    const [people, total] = await Promise.all([
-      User.find(match).select(fields).sort({ name: 1, _id: 1 }).skip((page - 1) * pageSize).limit(pageSize).lean<Person[]>(),
-      User.countDocuments(match),
-    ]);
+    const { company, actor, canManage, dates, people, page, total, pages } = await rosterPage(req);
     const plan = await loadRosterPlan(company, actor, people, dates, canManage);
     const employees = people.map((person: Person) => ({
       id: person._id,
@@ -106,7 +116,7 @@ export async function listRoster(req: any, res: Response, next: NextFunction) {
     return res.json({
       success: true,
       data: { employees, options: plan.options, canManage, minimumRestMinutes: minimumRestMinutes(),
-        page, total, pages: Math.max(1, Math.ceil(total / pageSize)) },
+        page, total, pages },
     });
   } catch (error) {
     next(error);
@@ -146,7 +156,7 @@ export async function rosterHistory(req: any, res: Response, next: NextFunction)
     const page = pageNumber(req.query.page);
     const employee = validateObjectId(req.query.employeeId, "employee");
     const { dateKey: date, date: at } = parseAttendanceDate(req.query.date);
-    const person = await User.findOne({ ...match, _id: employee }).select(fields).lean<Person | null>();
+    const person = await User.findOne({ ...match, _id: employee }).select(rosterEmployeeFields).lean<Person | null>();
     if (!person) throw generateError("Employee not found", 404);
 
     const history = await History.findOne({
@@ -231,12 +241,12 @@ export function rosterAction(action: Action) {
         if (action === "publish") await lockSchedules(company, ids, session);
         const rotation = rotationId ? await activeRotation(company, rotationId, session) : null;
         const people: Person[] = await User.find({ ...match, _id: { $in: ids } })
-          .session(session).select(fields).lean();
+          .session(session).select(rosterEmployeeFields).lean();
         if (people.length !== ids.length) throw generateError("Employee not found or outside your coverage", 403);
 
         const byId = new Map(people.map(person => [String(person._id), person]));
         const checkRest = action === "validate" || action === "publish";
-        const plan = await loadRosterPlan(company, actor, people, dates, true, session, checkRest);
+        const plan = await loadRosterPlan(company, actor, people, dates, true, session, checkRest ? "rest" : "planner");
         const changes: ShiftChange[] = [];
         const events = [];
         const writes = [];
@@ -270,7 +280,7 @@ export function rosterAction(action: Action) {
             changes.push({ employee: target.employeeId, date: target.date,
               shift: draft.kind === "default" ? cell.fallback : draft });
             if (action === "validate") continue;
-            published = draft.kind === "default" ? null : draft;
+            published = draft.kind === "default" ? null : { ...draft, publishedRevision: target.revision + 1 };
             draft = null;
           }
 

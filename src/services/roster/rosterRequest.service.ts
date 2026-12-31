@@ -154,15 +154,16 @@ async function publish(
 
   for (const { employee, date, shift, revision, previous } of edits) {
     const identity = { employee, date, company };
+    const published = { ...shift, publishedRevision: revision + 1 };
     const result = await RosterDay.updateOne(
       { ...identity, revision, draft: null },
-      { $set: { published: shift, revision: revision + 1 } },
+      { $set: { published, revision: revision + 1 } },
       { upsert: revision === 0, session }
     );
     if (!result.matchedCount && !result.upsertedCount) throw generateError(stale, 409);
 
     await RosterEvent.create([{
-      ...identity, action: "publish", revision: revision + 1, previous, next: shift,
+      ...identity, action: "publish", revision: revision + 1, previous, next: published,
       actor: actor._id, actorName: actor.name || "Manager", at: new Date(),
       reason: "Approved shift " + request.kind + ": " + request._id,
     }], { session });

@@ -5,6 +5,8 @@ import { RosterChoice, RosterDay } from "../../schemas/WorkforcePolicy/RosterDay
 import Assignment from "../../schemas/WorkforcePolicy/WorkforcePolicyAssignment.schema";
 import Schedule from "../../schemas/WorkforcePolicy/WorkSchedule.schema";
 import Version from "../../schemas/WorkforcePolicy/WorkScheduleVersion.schema";
+import HolidayVersion from "../../schemas/WorkforcePolicy/HolidayCalendarVersion.schema";
+import { applyRoster } from "./publishedRoster";
 import { classifyEmployeeDay } from "../attendance/employeeDayContext.utils";
 import {
   calendarEmployeeActive, calendarOrganizationAccess, effectiveOn, selectCalendarPolicy,
@@ -62,8 +64,10 @@ export async function loadRosterPlan(
   dates: string[],
   canManage: boolean,
   session: ClientSession | null = null,
-  checkNeighbors = false
+  mode: "planner" | "rest" | "report" = "planner"
 ) {
+  const checkNeighbors = mode === "rest";
+  const report = mode === "report";
   const ids = people.map(person => person._id);
   const padding = checkNeighbors ? boundaryDays : 0;
   const first = addDateDays(dates[0], -padding);
@@ -83,7 +87,7 @@ export async function loadRosterPlan(
 
   const assignments = await Assignment.find({
     ...during,
-    resourceType: "work_schedule",
+    resourceType: report ? { $in: ["work_schedule", "holiday_calendar"] } : "work_schedule",
     $and: [{ $or: [
       { scopeType: "company" },
       { scopeType: "employee", scopeId: { $in: ids } },
@@ -93,12 +97,37 @@ export async function loadRosterPlan(
         ...people.map(p => p.officeLocation), ...histories.map(h => h.officeLocation),
       ].filter(Boolean) } },
     ] }],
-  }).session(session).select("scopeId scopeType resource effectiveFrom effectiveTo").lean();
+  }).session(session).select("resourceType scopeId scopeType resource effectiveFrom effectiveTo").lean();
+
+  // Index by scope once per page. A date has at most five relevant scope keys.
+  const byScope = new Map<string, typeof assignments>();
+  for (const assignment of assignments) {
+    const key = assignment.scopeType + ":" + (assignment.scopeId || "");
+    if (!byScope.has(key)) byScope.set(key, []);
+    byScope.get(key)!.push(assignment);
+  }
+  const byEmployee = new Map<string, typeof histories>();
+  for (const item of histories) {
+    const key = String(item.employee);
+    if (!byEmployee.has(key)) byEmployee.set(key, []);
+    byEmployee.get(key)!.push(item);
+  }
+  const resources = (type: string) => assignments.filter(a => a.resourceType === type).map(a => a.resource);
+  const holidays = report ? await HolidayVersion.find({
+    company, calendar: { $in: resources("holiday_calendar") }, status: "published",
+    effectiveFrom: { $ne: null, $lte: to },
+  }).session(session).select("calendar versionNumber status effectiveFrom timezone holidays").lean() : [];
+  const byCalendar = new Map<string, typeof holidays>();
+  for (const version of holidays) {
+    const key = String(version.calendar);
+    if (!byCalendar.has(key)) byCalendar.set(key, []);
+    byCalendar.get(key)!.push(version);
+  }
 
   const schedules = await Schedule.find({
     company,
     $or: [
-      { _id: { $in: assignments.map(a => a.resource) } },
+      { _id: { $in: resources("work_schedule") } },
       ...(canManage ? [{ status: "active" }] : []),
     ],
   }).session(session).select("name code status").sort({ name: 1, _id: 1 }).lean();
@@ -120,9 +149,9 @@ export async function loadRosterPlan(
   }
 
   const rows = await RosterDay.find({ company, employee: { $in: ids }, date: { $gte: first, $lte: last } })
-    .session(session).lean();
+    .session(session).select(report ? "employee date published" : "employee date revision draft published").lean();
   const saved = new Map(rows.map(row => [`${row.employee}:${row.date}`, row]));
-  const guard = await loadRosterGuards(company, ids, dates, session);
+  const guard = report ? null : await loadRosterGuards(company, ids, dates, session);
   const now = new Date();
   const todayByZone = new Map<string, string>();
 
@@ -149,7 +178,7 @@ export async function loadRosterPlan(
   /** Neighbor checks use the live schedule, even over an HR coverage boundary. */
   function scheduleFor(person: Person, date: string) {
     const employee = String(person._id);
-    const history = histories.find(h => String(h.employee) === employee && effectiveOn(h, date));
+    const history = byEmployee.get(employee)?.find(h => effectiveOn(h, date));
 
     const scopes: Record<string, string> = {
       company: "",
@@ -158,14 +187,39 @@ export async function loadRosterPlan(
       team: String(history?.teamId || ""),
       location: String(history?.officeLocation || person.officeLocation || ""),
     };
-    const candidates = assignments.filter(a => scopes[a.scopeType] === String(a.scopeId || ""));
+    const applicable = Object.entries(scopes).flatMap(([type, id]) =>
+      type === "company" || id ? byScope.get(type + ":" + id) || [] : []);
+    const candidates = applicable.filter(a => a.resourceType === "work_schedule");
     const matchingVersions = candidates.flatMap(a => versionsBySchedule.get(String(a.resource)) || []);
     const base = selectCalendarPolicy(candidates, matchingVersions, date)?.version;
     const workingDay = classifyEmployeeDay({ attendanceDate: date, workScheduleVersion: base }).schedule.isWorkingDay;
     const fallback = base ? snapshot(base, workingDay ? "shift" : "off") : null;
     const row = saved.get(`${employee}:${date}`);
     const current = row?.published || fallback;
-    return { row, fallback, current, history };
+    return { row, fallback, current, history, applicable, base };
+  }
+
+  /** Reports use live shifts only, applying holidays after the dated override just like attendance. */
+  function reportDay(person: Person, date: string) {
+    if (!report || !actor || !calendarEmployeeActive(person, date)) return null;
+    const { row, current, history, applicable, base } = scheduleFor(person, date);
+    if (!canSeeRosterDate(actor, person, history)) return null;
+
+    const calendars = applicable.filter(a => a.resourceType === "holiday_calendar");
+    const candidates = calendars.flatMap(a => byCalendar.get(String(a.resource)) || []);
+    const holiday = selectCalendarPolicy(calendars, candidates, date)?.version;
+    const override = row?.published ? { ...row.published, employee: person._id, date } : null;
+    const schedule = applyRoster({ version: base }, override);
+    const day = classifyEmployeeDay({
+      attendanceDate: date, workScheduleVersion: schedule.version, holidayCalendarVersion: holiday,
+    });
+
+    return {
+      date, dayType: day.dayType, holiday: day.holiday?.name || null,
+      source: override ? "roster" : base ? "default" : "unassigned",
+      publishedRevision: override?.publishedRevision || null,
+      shift: shiftLabel(current), expectedMinutes: day.expectedWorkMinutes,
+    };
   }
 
   function cell(person: Person, date: string) {
@@ -174,6 +228,7 @@ export async function loadRosterPlan(
     // Self-service supplies only the authenticated employee and verified peers.
     if (actor !== null && !canSeeRosterDate(actor, person, history)) return null;
     const zone = current?.rules?.timezone || fallback?.rules?.timezone;
+    if (!guard) throw new Error("Reports cannot edit the roster");
     let blocked = guard(employee, date);
     if (!calendarEmployeeActive(person, date)) blocked = "Outside employment dates";
     else if (date < today(zone)) blocked = "Past date";
@@ -230,5 +285,5 @@ export async function loadRosterPlan(
     });
   }
 
-  return { cell, options, validateRest };
+  return { cell, options, validateRest, reportDay };
 }

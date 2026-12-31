@@ -142,6 +142,7 @@ function buildPolicyFields(context: any) {
     workScheduleAssignment: refs.workSchedule?.assignmentId || null,
     workSchedule: refs.workSchedule?.resourceId || null,
     workScheduleVersion: refs.workSchedule?.versionId || null,
+    ...(refs.workSchedule?.roster ? { rosterSnapshot: refs.workSchedule.roster } : {}),
     holidayCalendarAssignment: refs.holidayCalendar?.assignmentId || null,
     holidayCalendar: refs.holidayCalendar?.resourceId || null,
     holidayCalendarVersion: refs.holidayCalendar?.versionId || null,

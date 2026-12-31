@@ -152,6 +152,7 @@ function contextSnapshots(context: any) {
     workScheduleAssignment: optionalObjectId(scheduleReference.assignmentId),
     workSchedule: optionalObjectId(scheduleReference.resourceId),
     workScheduleVersion: optionalObjectId(scheduleReference.versionId),
+    rosterSnapshot: scheduleReference.roster,
     holidayCalendarAssignment: optionalObjectId(holidayReference.assignmentId),
     holidayCalendar: optionalObjectId(holidayReference.resourceId),
     holidayCalendarVersion: optionalObjectId(holidayReference.versionId),

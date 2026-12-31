@@ -342,6 +342,7 @@ async function calculateRequest(options: {
     portion: requestedPortion,
     units: requestedUnits,
     dayTypeSnapshot: context.dayType,
+    rosterSnapshot: context.policyReferences?.workSchedule?.roster,
     expectedWorkMinutesSnapshot: context.expectedWorkMinutes,
     employeeAssignmentHistory: optionalObjectId(context.organizationAssignment?._id),
     department: optionalObjectId(context.organizationAssignment?.department),

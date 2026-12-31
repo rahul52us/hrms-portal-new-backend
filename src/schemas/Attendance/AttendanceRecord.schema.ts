@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { RosterSnapshot, rosterSnapshotSchema } from "../WorkforcePolicy/RosterSnapshot";
 
 export const ATTENDANCE_RECORD_STATUSES = [
   "pending",
@@ -105,6 +106,7 @@ export interface AttendanceRecordI extends Document {
   attendancePolicyAssignment?: mongoose.Types.ObjectId | null;
   attendancePolicy?: mongoose.Types.ObjectId | null;
   attendancePolicyVersion?: mongoose.Types.ObjectId | null;
+  rosterSnapshot?: RosterSnapshot;
   workScheduleAssignment?: mongoose.Types.ObjectId | null;
   workSchedule?: mongoose.Types.ObjectId | null;
   workScheduleVersion?: mongoose.Types.ObjectId | null;
@@ -309,6 +311,7 @@ const AttendanceRecordSchema = new Schema<AttendanceRecordI>(
       ref: "AttendancePolicyVersion",
       default: null,
     },
+    rosterSnapshot: { type: rosterSnapshotSchema, default: undefined },
     workScheduleAssignment: {
       type: Schema.Types.ObjectId,
       ref: "WorkforcePolicyAssignment",

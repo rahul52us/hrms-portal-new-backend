@@ -95,6 +95,7 @@ export function buildAttendanceEmployeeSummary(options: {
       attendanceDate: record.attendanceDate,
       attendanceRecord: record._id,
       attendanceRevisionNumber: Number(record.revisionNumber || 0),
+      ...(record.rosterSnapshot ? { rosterSnapshot: record.rosterSnapshot } : {}),
       status: record.status,
       dayType: record.dayTypeSnapshot || "working_day",
       workMode: record.workMode || "office",

@@ -174,6 +174,7 @@ export function contextSnapshotFields(context: any) {
     workScheduleAssignment: optionalObjectId(schedule.assignmentId),
     workSchedule: optionalObjectId(schedule.resourceId),
     workScheduleVersion: optionalObjectId(schedule.versionId),
+    rosterSnapshot: schedule.roster,
     holidayCalendarAssignment: optionalObjectId(holiday.assignmentId),
     holidayCalendar: optionalObjectId(holiday.resourceId),
     holidayCalendarVersion: optionalObjectId(holiday.versionId),

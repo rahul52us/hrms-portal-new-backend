@@ -3,6 +3,7 @@ import type { WorkScheduleRules } from "./WorkScheduleVersion.schema";
 
 export type RosterChoice = {
   kind: "shift" | "off" | "default";
+  publishedRevision?: number;
   schedule?: Types.ObjectId;
   version?: Types.ObjectId;
   versionNumber?: number;
@@ -23,6 +24,7 @@ export type RosterDayData = {
 
 // Snapshot the server-resolved version, never a rules object supplied by the browser.
 export const choice = new Schema<RosterChoice>({
+  publishedRevision: { type: Number, min: 1 },
   kind: { type: String, required: true, enum: ["shift", "off", "default"] },
   schedule: { type: Schema.Types.ObjectId, ref: "WorkSchedule" },
   version: { type: Schema.Types.ObjectId, ref: "WorkScheduleVersion" },
