@@ -47,6 +47,7 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 app.use(["/api/timesheets", "/api/workforce-policies/timesheet-policies", "/api/onboarding", "/api/assets"], bodyParser.json({ limit: "256kb" }));
 app.use(bodyParser.json({ limit: "50mb" }));
 app.use(bodyParser.urlencoded({ extended: true }));
@@ -101,11 +102,15 @@ app.get("/db-check", async (req: Request, res: Response) => {
 app.use("/public", express.static(path.join(process.cwd(), "public")));
 
 app.use(async (req: Request, res: Response, next: NextFunction) => {
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
+  }
   try {
     await connectToDatabase();
     next();
   } catch (error: any) {
     console.error("Database bootstrap failed:", error.message);
+    res.setHeader("Access-Control-Allow-Origin", "*");
     res.status(500).json({ error: "Database connection failed" });
   }
 });

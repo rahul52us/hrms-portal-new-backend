@@ -6,6 +6,9 @@ const errorMiddleware = (
   res: Response,
   next: NextFunction
 ) => {
+  if (!res.headersSent) {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
   if (err?.name === "VersionError") {
     return res.status(409).send({ message: "This record changed in another request. Reload before trying again.", statusCode: 409, status: "error" });
   }

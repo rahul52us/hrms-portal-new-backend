@@ -9,7 +9,6 @@ import {
   handleContactServiceMail,
   setPasswordService,
 } from "../services/auth/auth.service";
-import { processResumeData } from "../config/common/resumeProcessor";
 const router = express.Router();
 
 router.post("/create", createUser);
@@ -24,5 +23,12 @@ router.post('/reset-password',resetPassword)
 router.post('/change-password',authenticate,changePasswordService)
 router.get('/verify-email/:token',VerifyEmailToken)
 router.post('/get/users',authenticate,getUsersByCompany)
-router.post('/processResume',processResumeData)
+router.post('/processResume', async (req, res, next) => {
+  try {
+    const { processResumeData } = await import("../config/common/resumeProcessor");
+    return await processResumeData(req, res);
+  } catch (err) {
+    next(err);
+  }
+})
 export default router;

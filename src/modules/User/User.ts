@@ -32,6 +32,7 @@ import {
 } from "../../services/permissions/permission.utils";
 import { resolveProjectWorkspaceAccess } from "../../services/project/projectAccess.service";
 import { resolveTimesheetWorkspaceAccess } from "../../services/timesheet/timesheetOperationsAccess.service";
+import { getAuthenticatedCompany } from "../config/requestCompanyContext";
 
 dotenv.config();
 
@@ -70,18 +71,27 @@ async function getReportingDescendantIds(
 }
 
 const MeUser = async (req: any, res: Response): Promise<any> => {
+  const companyId = req.bodyData?.company ? String(req.bodyData.company) : "";
+  const preloadedCompany = companyId ? getAuthenticatedCompany(req, companyId) : null;
+  const isSuperadmin = String(req.bodyData?.role || "").toLowerCase() === "superadmin";
 
   const [profile_details, companyDetails, linkedCompanyDocuments, reportingManager, projectAccess, timesheetAccess] = await Promise.all([
-    ProfileDetails.findById(req.bodyData.profile_details),
-    req.bodyData?.company ? Company.findById(req.bodyData.company) : null,
-    Company.find({
-      type: "user",
-      userId: req.userId,
-      deletedAt: { $exists: false },
-    })
-      .populate("companyOrg", "company_name companyCode primaryThemeColor sidebarColors is_active")
-      .sort({ lastActiveAt: -1, createdAt: -1 })
-      .lean(),
+    req.bodyData?.profile_details
+      ? ProfileDetails.findById(req.bodyData.profile_details).lean()
+      : null,
+    companyId
+      ? (preloadedCompany || Company.findById(companyId).lean())
+      : null,
+    isSuperadmin
+      ? []
+      : Company.find({
+          type: "user",
+          userId: req.userId,
+          deletedAt: { $exists: false },
+        })
+          .populate("companyOrg", "company_name companyCode primaryThemeColor sidebarColors is_active")
+          .sort({ lastActiveAt: -1, createdAt: -1 })
+          .lean(),
     req.bodyData?.reportingManager
       ? User.findById(req.bodyData.reportingManager)
           .select("_id name username role designation")

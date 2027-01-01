@@ -119,6 +119,15 @@ async function findUserByLoginUsername(username: string) {
     return null;
   }
 
+  // Exact match hits the username index directly before falling back to case-insensitive regex.
+  const exactMatch = await User.findOne({
+    username: normalizedUsername,
+    deletedAt: { $exists: false },
+  }).select("+failedLoginAttempts +lastFailedLoginAt +loginLockedUntil");
+  if (exactMatch) {
+    return exactMatch;
+  }
+
   const usernameRegex = new RegExp(`^${escapeRegex(normalizedUsername)}$`, "i");
 
   return User.findOne({
